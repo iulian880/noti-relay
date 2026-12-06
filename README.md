@@ -197,7 +197,7 @@ If notifications stop reaching your phone:
 
 ## Notes
 
-- Some code comments reference an internal design document not tracked in this repository; feature design specs and implementation plans live under [`docs/superpowers/`](docs/superpowers/).
+- Some code comments reference an internal design document not tracked in this repository.
 - One user-facing synthetic test message (`NtfyClient.SendSyntheticTestAsync`) is intentionally in Romanian; the rest of the UI and logs are in English.
 
 ---
