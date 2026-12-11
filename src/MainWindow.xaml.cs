@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Windows;
@@ -18,7 +19,10 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _pollTimer;
     private readonly HashSet<uint> _seenNotificationIds = new();
 
-    private readonly HttpClient _httpClient = new()
+    private readonly HttpClient _httpClient = new(new HttpClientHandler
+    {
+        DefaultProxyCredentials = CredentialCache.DefaultCredentials
+    })
     {
         Timeout = TimeSpan.FromSeconds(15)
     };
