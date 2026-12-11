@@ -56,6 +56,25 @@ public class SendingGateTests
     }
 
     [Fact]
+    public async Task WaitUntilOpen_WakesWhenTheLastHoldIsReleased()
+    {
+        var gate = new SendingGate();
+        gate.Hold(SendingHold.LaunchQuestion);
+        gate.Hold(SendingHold.StoppedByUser);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+        Task wait = gate.WaitUntilOpenAsync(timeout.Token);
+        Assert.False(wait.IsCompleted);
+
+        gate.Release(SendingHold.LaunchQuestion);
+        Assert.False(wait.IsCompleted);
+
+        gate.Release(SendingHold.StoppedByUser);
+        await wait;
+        Assert.True(gate.IsOpen);
+    }
+
+    [Fact]
     public void Debounce_IgnoresASecondClickInsideTheWindow()
     {
         var debounce = new ActionDebounce(TimeSpan.FromMilliseconds(700));

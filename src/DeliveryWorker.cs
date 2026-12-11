@@ -110,20 +110,28 @@ public sealed class DeliveryWorker
 
                     if (!_gate.IsOpen)
                     {
-                        await Task.Delay(250, cancellationToken);
+                        await _gate.WaitUntilOpenAsync(cancellationToken);
                         continue;
                     }
 
-                    var item = await _queue.GetNextDueAsync();
+                    var (item, nextRetryUtc) = await _queue.GetNextAttemptAsync(cancellationToken);
 
                     if (item is null)
                     {
-                        await Task.Delay(
-                            1000,
-                            cancellationToken);
+                        TimeSpan wait = Timeout.InfiniteTimeSpan;
+                        if (nextRetryUtc is { } retryUtc)
+                        {
+                            double milliseconds = (retryUtc - DateTime.UtcNow).TotalMilliseconds;
+                            wait = TimeSpan.FromMilliseconds(
+                                Math.Clamp(milliseconds, 1, BackoffRecheckInterval.TotalMilliseconds));
+                        }
 
+                        await _queue.WaitForEnqueueAsync(wait, cancellationToken);
                         continue;
                     }
+
+                    if (!_gate.IsOpen)
+                        continue;
 
                     var watch = Stopwatch.StartNew();
 

@@ -17,6 +17,10 @@ public sealed class TeamsInboxWatcher
     private static readonly string BaselinePath =
         Path.Combine(StateDirectory, "teams-inbox-baseline.dat");
 
+    private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ChangeDebounce = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan FileStabilityDelay = TimeSpan.FromMilliseconds(250);
+
     // A file that still cannot be parsed after this many attempts (about
     // one minute at 10 s apart) is skipped instead of retried forever.
     internal const int MaxProcessingAttempts = 6;
@@ -25,6 +29,7 @@ public sealed class TeamsInboxWatcher
     private readonly Func<string> _topicProvider;
     private readonly Action<string> _log;
     private readonly Action? _onOlderHeld;
+    private readonly AsyncSignal _inboxChanged = new();
 
     private readonly HashSet<string> _processedMessageKeys;
     private readonly HashSet<string> _baselineFileNames;
@@ -69,58 +74,36 @@ public sealed class TeamsInboxWatcher
     }
 
     /// <summary>
-    /// Inbox messages that were never forwarded (they arrived while NotiRelay was closed).
-    /// Call only while monitoring is stopped. Files that cannot be read or parsed yet are
-    /// left out and follow the normal path once monitoring runs.
+    /// Applies startup retention and returns recent unprocessed messages for the launch question.
+    /// Call before starting monitoring.
     /// </summary>
-    public IReadOnlyList<MissedTeamsMessage> FindUnsent(string inboxPath)
+    internal IReadOnlyList<MissedTeamsMessage> PrepareAtStartup(
+        string inboxPath,
+        DateTimeOffset launchTime,
+        bool collectMissed,
+        CancellationToken cancellationToken)
     {
         if (_workerTask is not null)
         {
             throw new InvalidOperationException(
-                "Stop Teams monitoring before looking for unsent messages.");
+                "Stop Teams monitoring before preparing the inbox.");
         }
 
-        // First run: Start will baseline every existing file, so nothing counts as missed.
-        if (!File.Exists(BaselinePath) || !Directory.Exists(inboxPath))
-            return Array.Empty<MissedTeamsMessage>();
-
-        var files = new List<(string FileName, TeamsInboxMessage Message, DateTimeOffset FileTimeUtc)>();
-
-        foreach (string path in Directory.GetFiles(
-                     inboxPath,
-                     "*.json",
-                     SearchOption.TopDirectoryOnly))
+        // On the first run, Start baselines the files retained by the cleanup.
+        TeamsInboxStartupResult scan = TeamsInboxStartup.Scan(
+            inboxPath, launchTime, collectMissed && File.Exists(BaselinePath), cancellationToken);
+        if (scan.RemovedFiles > 0)
         {
-            string name = Path.GetFileName(path);
+            Report($"Teams inbox cleanup removed {scan.RemovedFiles} message file(s) older than 48 hours.");
+        }
 
-            if (_baselineFileNames.Contains(name))
-                continue;
-
-            try
-            {
-                if (TeamsMessageParser.TryParse(
-                        File.ReadAllText(path),
-                        out TeamsInboxMessage? message,
-                        out _) &&
-                    message is not null)
-                {
-                    files.Add((
-                        name,
-                        message,
-                        new DateTimeOffset(File.GetLastWriteTimeUtc(path))));
-                }
-            }
-            catch (Exception ex) when (
-                ex is IOException || ex is UnauthorizedAccessException)
-            {
-                // Still syncing, locked or not downloaded yet: the normal scan reads it
-                // later and holds it, since it was written before monitoring started.
-            }
+        if (scan.UnavailableFiles > 0)
+        {
+            Report($"Teams inbox cleanup left {scan.UnavailableFiles} file(s) that were unavailable or changing.");
         }
 
         return MissedMessages.SelectUnsent(
-            files,
+            scan.RecentMessages.Where(file => (file.Message.CreatedAt ?? file.FileTimeUtc) < launchTime),
             _baselineFileNames,
             _processedMessageKeys);
     }
@@ -133,10 +116,16 @@ public sealed class TeamsInboxWatcher
     /// everything held and every old message still to arrive in this run. The worker
     /// applies it on its own thread at the start of its next loop.
     /// </summary>
-    public void ResolveHeld(bool send, IEnumerable<string> askedKeys) =>
+    public void ResolveHeld(bool send, IEnumerable<string> askedKeys)
+    {
         _held.Resolve(send, askedKeys);
+        _inboxChanged.Set();
+    }
 
-    public void Start(string inboxPath, IReadOnlyList<MissedTeamsMessage>? held = null)
+    public void Start(
+        string inboxPath,
+        IReadOnlyList<MissedTeamsMessage>? held = null,
+        DateTimeOffset? launchTime = null)
     {
         if (_workerTask is not null)
             return;
@@ -152,7 +141,7 @@ public sealed class TeamsInboxWatcher
 
         _inboxPath = Path.GetFullPath(inboxPath);
 
-        // First run: ignore files already present in the inbox.
+        // First run: ignore files from before startup, keeping arrivals during cleanup live.
         if (!File.Exists(BaselinePath))
         {
             string[] existingFiles = Directory.GetFiles(
@@ -160,11 +149,16 @@ public sealed class TeamsInboxWatcher
                 "*.json",
                 SearchOption.TopDirectoryOnly);
 
+            int ignored = 0;
             foreach (string path in existingFiles)
             {
                 var info = new FileInfo(path);
 
+                if (launchTime is { } started && info.LastWriteTimeUtc >= started.UtcDateTime)
+                    continue;
+
                 _baselineFileNames.Add(Path.GetFileName(path));
+                ignored++;
 
                 _fileStates[path] = new FileState(
                     info.Length,
@@ -178,7 +172,7 @@ public sealed class TeamsInboxWatcher
 
             Report(
                 $"Initial Teams inbox baseline created. " +
-                $"Existing files ignored: {existingFiles.Length}.");
+                $"Existing files ignored: {ignored}.");
         }
         else
         {
@@ -208,7 +202,7 @@ public sealed class TeamsInboxWatcher
 
         // Anything written before this moment is from before: held, never sent unasked,
         // even when its file only appears later.
-        _held.Start(DateTimeOffset.UtcNow, held);
+        _held.Start(launchTime ?? DateTimeOffset.UtcNow, held);
         _heldTopicWarningShown = false;
 
         if (held is { Count: > 0 })
@@ -248,19 +242,21 @@ public sealed class TeamsInboxWatcher
 
     private async Task RunAsync(CancellationToken cancellationToken)
     {
+        using FileSystemWatcher? watcher = WatchInbox();
+
         while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
                 await ApplyHeldDecisionAsync(cancellationToken);
 
-                await ScanInboxAsync(cancellationToken);
+                TimeSpan wait = await ScanInboxAsync(cancellationToken);
 
                 DateTimeOffset pausedUtc = DateTimeOffset.UtcNow;
 
-                await Task.Delay(
-                    TimeSpan.FromSeconds(2),
-                    cancellationToken);
+                // Fall back to a scan when OneDrive or the filesystem misses an event.
+                if (await _inboxChanged.WaitAsync(wait, cancellationToken))
+                    await Task.Delay(ChangeDebounce, cancellationToken);
 
                 NoticeSleep(pausedUtc, DateTimeOffset.UtcNow);
             }
@@ -291,6 +287,32 @@ public sealed class TeamsInboxWatcher
         }
 
         Report("Teams inbox worker stopped.");
+    }
+
+    private FileSystemWatcher? WatchInbox()
+    {
+        FileSystemWatcher? watcher = null;
+        try
+        {
+            watcher = new FileSystemWatcher(_inboxPath, "*.json")
+            {
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
+            };
+            watcher.Created += (_, _) => _inboxChanged.Set();
+            watcher.Changed += (_, _) => _inboxChanged.Set();
+            watcher.Renamed += (_, _) => _inboxChanged.Set();
+            watcher.Deleted += (_, _) => _inboxChanged.Set();
+            watcher.Error += (_, _) => _inboxChanged.Set();
+            watcher.EnableRaisingEvents = true;
+            return watcher;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+                                   or System.ComponentModel.Win32Exception)
+        {
+            watcher?.Dispose();
+            DebugTrace.Detail("Teams folder events unavailable; using periodic scans", ex);
+            return null;
+        }
     }
 
     // The PC slept through the scan pause: messages written while it slept and synced only
@@ -390,7 +412,7 @@ public sealed class TeamsInboxWatcher
         Report($"Missed Teams messages queued: {queued}.");
     }
 
-    private async Task ScanInboxAsync(
+    private async Task<TimeSpan> ScanInboxAsync(
         CancellationToken cancellationToken)
     {
         string[] files;
@@ -406,7 +428,7 @@ public sealed class TeamsInboxWatcher
         {
             DebugTrace.Detail("Cannot scan Teams inbox", ex);
             Report("Cannot scan Teams inbox: " + ex.Message);
-            return;
+            return ScanInterval;
         }
 
         var presentFiles = new HashSet<string>(
@@ -415,6 +437,7 @@ public sealed class TeamsInboxWatcher
 
         _scanHeld = 0;
         _scanSkipped = 0;
+        DateTime nextCheckUtc = DateTime.MaxValue;
 
         foreach (string oldPath in _fileStates.Keys
                      .Where(path => !presentFiles.Contains(path))
@@ -443,41 +466,40 @@ public sealed class TeamsInboxWatcher
                     bool existedInBaseline =
                         _baselineFileNames.Contains(Path.GetFileName(path));
 
-                    _fileStates[path] = new FileState(
+                    state = new FileState(
                         info.Length,
                         info.LastWriteTimeUtc)
                     {
                         Processed = existedInBaseline
                     };
-
-                    continue;
+                    _fileStates[path] = state;
                 }
 
                 // Detect changes during OneDrive synchronization.
-                if (state.Length != info.Length ||
-                    state.LastWriteTimeUtc != info.LastWriteTimeUtc)
+                else if (state.Length != info.Length ||
+                         state.LastWriteTimeUtc != info.LastWriteTimeUtc)
                 {
                     state.Length = info.Length;
                     state.LastWriteTimeUtc = info.LastWriteTimeUtc;
-                    state.StableScans = 0;
+                    state.StableAfterUtc = DateTime.UtcNow + FileStabilityDelay;
                     state.Processed = false;
                     state.FailedAttempts = 0;
                     state.RetryAfterUtc = DateTime.MinValue;
-                    continue;
                 }
 
                 if (state.Processed)
                     continue;
 
-                // Require two stable observations before reading.
-                if (state.StableScans < 1)
+                // Two observations must be separated in time even during a burst of file events.
+                DateTime readyUtc = state.StableAfterUtc > state.RetryAfterUtc
+                    ? state.StableAfterUtc
+                    : state.RetryAfterUtc;
+                if (readyUtc > DateTime.UtcNow)
                 {
-                    state.StableScans++;
+                    if (readyUtc < nextCheckUtc)
+                        nextCheckUtc = readyUtc;
                     continue;
                 }
-
-                if (state.RetryAfterUtc > DateTime.UtcNow)
-                    continue;
 
                 await ProcessFileAsync(
                     path,
@@ -521,6 +543,9 @@ public sealed class TeamsInboxWatcher
                 // The question is asked on the UI thread; a failure here must not stop the scan.
             }
         }
+
+        double milliseconds = (nextCheckUtc - DateTime.UtcNow).TotalMilliseconds;
+        return TimeSpan.FromMilliseconds(Math.Clamp(milliseconds, 1, ScanInterval.TotalMilliseconds));
     }
 
     private async Task ProcessFileAsync(
@@ -956,7 +981,7 @@ public sealed class TeamsInboxWatcher
     {
         public long Length { get; set; }
         public DateTime LastWriteTimeUtc { get; set; }
-        public int StableScans { get; set; }
+        public DateTime StableAfterUtc { get; set; } = DateTime.UtcNow + FileStabilityDelay;
         public bool Processed { get; set; }
         public DateTime RetryAfterUtc { get; set; }
         public DateTime LastErrorLoggedUtc { get; set; }

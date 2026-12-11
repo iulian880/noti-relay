@@ -31,6 +31,7 @@ public sealed class DeliveryQueue
 
     private readonly string _storagePath;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly AsyncSignal _enqueued = new();
 
     private List<QueuedNotification> _items;
 
@@ -149,27 +150,37 @@ public sealed class DeliveryQueue
                 _items.Remove(item);
                 throw;
             }
-
-            return true;
         }
         finally
         {
             _gate.Release();
         }
+
+        _enqueued.Set();
+        return true;
     }
 
-    public async Task<QueuedNotification?> GetNextDueAsync()
+    internal Task WaitForEnqueueAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        _enqueued.WaitAsync(timeout, cancellationToken);
+
+    internal async Task<(QueuedNotification? Item, DateTime? NextRetryUtc)> GetNextAttemptAsync(
+        CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync();
+        await _gate.WaitAsync(cancellationToken);
 
         try
         {
             DateTime now = DateTime.UtcNow;
 
-            return _items
+            QueuedNotification? due = _items
                 .Where(item => item.NextAttemptUtc <= now)
-                .OrderBy(item => item.CreatedAtUtc)
-                .FirstOrDefault();
+                .MinBy(item => item.CreatedAtUtc);
+
+            DateTime? nextRetryUtc = due is null && _items.Count > 0
+                ? _items.Min(item => item.NextAttemptUtc)
+                : null;
+
+            return (due, nextRetryUtc);
         }
         finally
         {

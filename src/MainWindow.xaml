@@ -325,7 +325,7 @@
                     </StackPanel>
 
                     <TextBlock Style="{StaticResource SectionDesc}"
-                               Text="Monitor the locally synchronized OneDrive folder that receives Teams messages from a Power Automate flow."/>
+                               Text="Monitor the synced OneDrive inbox for Teams. At launch, NotiRelay removes Teams message files older than 48 hours."/>
 
                     <TextBlock Text="Teams inbox folder" Style="{StaticResource FieldLabel}"/>
                     <DockPanel Margin="0,0,0,12">

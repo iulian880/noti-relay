@@ -18,6 +18,7 @@ public partial class MainWindow : Window
 {
     private readonly DispatcherTimer _pollTimer;
     private readonly HashSet<uint> _seenNotificationIds = new();
+    private readonly CancellationTokenSource _startupCancellation = new();
 
     private readonly HttpClient _httpClient = new(new HttpClientHandler
     {
@@ -118,11 +119,7 @@ public partial class MainWindow : Window
         _heartbeatTimer.Tick += (_, _) => SaveHeartbeat();
         _heartbeatTimer.Start();
 
-        System.Windows.Application.Current.SessionEnding += (_, _) =>
-        {
-            _sessionEnding = true;
-            SaveHeartbeat();
-        };
+        System.Windows.Application.Current.SessionEnding += OnWindowsSessionEnding;
 
         TeamsInboxPathBox.Text = _settings.TeamsInboxPath;
 
@@ -219,28 +216,44 @@ public partial class MainWindow : Window
         _sendingGate.Hold(SendingHold.LaunchQuestion);
         _deliveryWorker.Start();
 
-        // Automatically start configured integrations.
-        Loaded += async (_, _) =>
-        {
-            // Launched by the "start with Windows" entry: go straight to the tray.
-            if (Array.IndexOf(Environment.GetCommandLineArgs(), StartupManager.AutostartArgument) >= 0)
-                WindowState = WindowState.Minimized;
+        Loaded += OnMainWindowLoaded;
+    }
 
-            // Old queue items are listed before monitoring can add new ones, so
-            // "start from now" removes only what was waiting from before.
-            PendingSnapshot backlog = await SnapshotQueueAsync();
+    private async void OnMainWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        Loaded -= OnMainWindowLoaded;
+        DateTimeOffset launchTime = DateTimeOffset.UtcNow;
+        CancellationToken cancellationToken = _startupCancellation.Token;
 
-            await AutoStartAsync();
-            await AutoStartTeamsInboxAsync();
+        // Launched by the "start with Windows" entry: go straight to the tray.
+        if (Array.IndexOf(Environment.GetCommandLineArgs(), StartupManager.AutostartArgument) >= 0)
+            WindowState = WindowState.Minimized;
 
-            if (_settings.CalendarEnabled)
-                StartCalendar(automatic: true);
+        // Snapshot the old queue before starting any producers.
+        PendingSnapshot backlog = await SnapshotQueueAsync();
+        if (cancellationToken.IsCancellationRequested)
+            return;
 
-            if (_settings.BatteryAlertsEnabled)
-                StartBatteryAlerts(automatic: true);
+        Task teamsStartup = AutoStartTeamsInboxAsync(launchTime, cancellationToken);
+        await AutoStartAsync();
+        await teamsStartup;
+        if (cancellationToken.IsCancellationRequested)
+            return;
 
-            await AskAboutBacklogAtLaunchAsync(backlog);
-        };
+        if (_settings.CalendarEnabled)
+            StartCalendar(automatic: true);
+
+        if (_settings.BatteryAlertsEnabled)
+            StartBatteryAlerts(automatic: true);
+
+        await AskAboutBacklogAtLaunchAsync(backlog);
+    }
+
+    private void OnWindowsSessionEnding(object sender, SessionEndingCancelEventArgs e)
+    {
+        _sessionEnding = true;
+        _startupCancellation.Cancel();
+        SaveHeartbeat();
     }
 
     // ==========================================
@@ -1063,6 +1076,7 @@ public partial class MainWindow : Window
             return;
 
         _isShuttingDown = true;
+        _startupCancellation.Cancel();
 
         _heartbeatTimer.Stop();
         SaveHeartbeat();
@@ -1456,7 +1470,8 @@ public partial class MainWindow : Window
 
     private void StartTeamsInboxMonitoring(
         bool automatic,
-        IReadOnlyList<MissedTeamsMessage>? held = null)
+        IReadOnlyList<MissedTeamsMessage>? held = null,
+        DateTimeOffset? launchTime = null)
     {
         if (_isTeamsInboxRunning)
             return;
@@ -1483,7 +1498,7 @@ public partial class MainWindow : Window
                 inboxPath);
         }
 
-        _teamsInboxWatcher.Start(inboxPath, held);
+        _teamsInboxWatcher.Start(inboxPath, held, launchTime);
 
         _isTeamsInboxRunning = true;
 
@@ -1505,9 +1520,10 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task AutoStartTeamsInboxAsync()
+    private async Task AutoStartTeamsInboxAsync(DateTimeOffset launchTime, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(_settings.TeamsInboxPath))
+        string inboxPath = _settings.TeamsInboxPath;
+        if (string.IsNullOrWhiteSpace(inboxPath))
         {
             AddLog(
                 "Teams auto-start skipped: inbox folder is not configured.");
@@ -1515,15 +1531,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!_settings.TryGetTopic(out _))
-        {
-            AddLog(
-                "Teams auto-start skipped: ntfy topic is not configured.");
-
-            return;
-        }
-
-        if (!Directory.Exists(_settings.TeamsInboxPath))
+        if (!Directory.Exists(inboxPath))
         {
             SetStatus(TeamsInboxStatus,
                 "Configured Teams inbox folder is unavailable. " +
@@ -1536,22 +1544,46 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Messages that arrived while the app was closed are held until the user answers.
+        // Clean the configured inbox even if forwarding has not been configured yet.
         IReadOnlyList<MissedTeamsMessage> missed = Array.Empty<MissedTeamsMessage>();
-        string inboxPath = _settings.TeamsInboxPath;
+        bool collectMissed = _settings.TryGetTopic(out _);
+        StartTeamsInboxButton.IsEnabled = false;
 
         try
         {
-            missed = await Task.Run(() => _teamsInboxWatcher.FindUnsent(inboxPath));
+            missed = await Task.Run(
+                () => _teamsInboxWatcher.PrepareAtStartup(inboxPath, launchTime, collectMissed, cancellationToken),
+                cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception ex)
         {
-            AddLog("Could not look for missed Teams messages: " + ex.Message, ex);
+            AddLog("Could not prepare the Teams inbox at launch: " + ex.Message, ex);
+        }
+        finally
+        {
+            if (!cancellationToken.IsCancellationRequested)
+                SetTeamsInboxRunningState(_isTeamsInboxRunning);
+        }
+
+        if (cancellationToken.IsCancellationRequested ||
+            !string.Equals(inboxPath, _settings.TeamsInboxPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (!_settings.TryGetTopic(out _))
+        {
+            AddLog("Teams auto-start skipped: ntfy topic is not configured.");
+            return;
         }
 
         try
         {
-            StartTeamsInboxMonitoring(automatic: true, held: missed);
+            StartTeamsInboxMonitoring(automatic: true, held: missed, launchTime: launchTime);
         }
         catch (Exception ex)
         {
@@ -2560,6 +2592,8 @@ public partial class MainWindow : Window
         _trayImage.Dispose();
 
         _httpClient.Dispose();
+        System.Windows.Application.Current.SessionEnding -= OnWindowsSessionEnding;
+        _startupCancellation.Dispose();
 
         base.OnClosed(e);
     }

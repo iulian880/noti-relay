@@ -20,6 +20,7 @@ public enum SendingHold
 /// </summary>
 public sealed class SendingGate
 {
+    private readonly AsyncSignal _opened = new();
     private int _holds;
 
     public bool IsOpen => Volatile.Read(ref _holds) == 0;
@@ -28,7 +29,19 @@ public sealed class SendingGate
 
     public void Hold(SendingHold reason) => Interlocked.Or(ref _holds, (int)reason);
 
-    public void Release(SendingHold reason) => Interlocked.And(ref _holds, ~(int)reason);
+    public void Release(SendingHold reason)
+    {
+        int mask = ~(int)reason;
+        int previous = Interlocked.And(ref _holds, mask);
+        if (previous != 0 && (previous & mask) == 0)
+            _opened.Set();
+    }
+
+    internal async Task WaitUntilOpenAsync(CancellationToken cancellationToken)
+    {
+        while (!IsOpen)
+            await _opened.WaitAsync(Timeout.InfiniteTimeSpan, cancellationToken);
+    }
 }
 
 /// <summary>
