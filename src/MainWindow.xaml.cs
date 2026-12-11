@@ -82,6 +82,7 @@ public partial class MainWindow : Window
     // this were missed while the app was closed.
     private readonly DateTimeOffset? _previousActiveUtc;
     private readonly DispatcherTimer _heartbeatTimer;
+    private Task _periodicHeartbeat = Task.CompletedTask;
 
     private readonly List<MissedOutlookToast> _missedOutlook = new();
     private DeliveryQueueWindow? _deliveryQueueWindow;
@@ -118,7 +119,11 @@ public partial class MainWindow : Window
         // Record that NotiRelay is running (every 30 s, on every forwarded toast, on exit
         // and when Windows signs out), so the next launch knows what was missed.
         _heartbeatTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
-        _heartbeatTimer.Tick += (_, _) => SaveHeartbeat();
+        _heartbeatTimer.Tick += (_, _) =>
+        {
+            if (!_isShuttingDown && !_sessionEnding && _periodicHeartbeat.IsCompleted)
+                _periodicHeartbeat = SaveHeartbeatAsync();
+        };
         _heartbeatTimer.Start();
 
         System.Windows.Application.Current.SessionEnding += OnWindowsSessionEnding;
@@ -255,7 +260,8 @@ public partial class MainWindow : Window
     {
         _sessionEnding = true;
         _startupCancellation.Cancel();
-        SaveHeartbeat();
+        // Windows expects this callback to finish before ending the session.
+        _ = SaveHeartbeatAsync(flushSynchronously: true);
     }
 
     // ==========================================
@@ -963,12 +969,15 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SaveHeartbeat()
+    private async Task SaveHeartbeatAsync(bool flushSynchronously = false)
     {
         try
         {
             _settings.LastActiveUtc = DateTimeOffset.UtcNow;
-            _settings.Save();
+            if (flushSynchronously)
+                _settings.Save();
+            else
+                await _settings.SaveAsync();
         }
         catch (Exception ex)
         {
@@ -1115,7 +1124,7 @@ public partial class MainWindow : Window
         _deliveryQueueWindow?.Close();
 
         _heartbeatTimer.Stop();
-        SaveHeartbeat();
+        Task finalHeartbeat = SaveHeartbeatAsync();
 
         AddLog("NotiRelay graceful shutdown started.");
 
@@ -1179,6 +1188,7 @@ public partial class MainWindow : Window
         }
 
         // All background services have now been awaited.
+        await finalHeartbeat;
         _allowExit = true;
         _trayIcon.Visible = false;
 
@@ -1452,7 +1462,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void StartTeamsInbox_Click(
+    private async void StartTeamsInbox_Click(
         object sender,
         RoutedEventArgs e)
     {
@@ -1461,7 +1471,10 @@ public partial class MainWindow : Window
 
         try
         {
-            StartTeamsInboxMonitoring(automatic: false);
+            await StartTeamsInboxMonitoringAsync(automatic: false);
+        }
+        catch (OperationCanceledException) when (_isShuttingDown || _sessionEnding)
+        {
         }
         catch (Exception ex)
         {
@@ -1504,55 +1517,51 @@ public partial class MainWindow : Window
         }
     }
 
-    private void StartTeamsInboxMonitoring(
+    private async Task StartTeamsInboxMonitoringAsync(
         bool automatic,
         IReadOnlyList<MissedTeamsMessage>? held = null,
         DateTimeOffset? launchTime = null)
     {
-        if (_isTeamsInboxRunning)
+        if (_isTeamsInboxRunning || _isShuttingDown || _sessionEnding || !StartTeamsInboxButton.IsEnabled)
             return;
 
-        if (_isShuttingDown)
-            return;
-
-        SaveEnteredTopicIfAny();
-
-        RequireTopic();
-
-        string inboxPath = _settings.TeamsInboxPath;
-
-        if (string.IsNullOrWhiteSpace(inboxPath))
+        StartTeamsInboxButton.IsEnabled = false;
+        try
         {
-            throw new InvalidOperationException(
-                "Select your locally synchronized NRL-Inbox folder first.");
+            SaveEnteredTopicIfAny();
+            RequireTopic();
+
+            string inboxPath = _settings.TeamsInboxPath;
+            if (string.IsNullOrWhiteSpace(inboxPath))
+            {
+                throw new InvalidOperationException(
+                    "Select your locally synchronized NRL-Inbox folder first.");
+            }
+
+            await _teamsInboxWatcher.StartAsync(inboxPath, held, launchTime, _startupCancellation.Token);
+            if (_isShuttingDown || _sessionEnding)
+                return;
+
+            _isTeamsInboxRunning = true;
+            SetStatus(TeamsInboxStatus,
+                "Teams inbox monitoring active. New messages are being forwarded.",
+                StatusKind.Success);
+
+            AddLog(automatic
+                ? "Teams inbox monitoring started automatically."
+                : "Teams inbox monitoring started by user.");
+
+            if (!string.IsNullOrWhiteSpace(_teamsInboxWatcher.RecoveryWarning))
+            {
+                AddLog(
+                    "TEAMS INBOX WARNING: " +
+                    _teamsInboxWatcher.RecoveryWarning);
+            }
         }
-
-        if (!Directory.Exists(inboxPath))
+        finally
         {
-            throw new DirectoryNotFoundException(
-                "The configured Teams inbox folder does not exist: " +
-                inboxPath);
-        }
-
-        _teamsInboxWatcher.Start(inboxPath, held, launchTime);
-
-        _isTeamsInboxRunning = true;
-
-        SetTeamsInboxRunningState(true);
-
-        SetStatus(TeamsInboxStatus,
-            "Teams inbox monitoring active. New messages are being forwarded.",
-            StatusKind.Success);
-
-        AddLog(automatic
-            ? "Teams inbox monitoring started automatically."
-            : "Teams inbox monitoring started by user.");
-
-        if (!string.IsNullOrWhiteSpace(_teamsInboxWatcher.RecoveryWarning))
-        {
-            AddLog(
-                "TEAMS INBOX WARNING: " +
-                _teamsInboxWatcher.RecoveryWarning);
+            if (!_isShuttingDown && !_sessionEnding)
+                SetTeamsInboxRunningState(_isTeamsInboxRunning);
         }
     }
 
@@ -1567,19 +1576,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!Directory.Exists(inboxPath))
-        {
-            SetStatus(TeamsInboxStatus,
-                "Configured Teams inbox folder is unavailable. " +
-                "Check OneDrive synchronization.",
-                StatusKind.Warning);
-
-            AddLog(
-                "Teams auto-start skipped: configured inbox folder is unavailable.");
-
-            return;
-        }
-
         // Clean the configured inbox even if forwarding has not been configured yet.
         IReadOnlyList<MissedTeamsMessage> missed = Array.Empty<MissedTeamsMessage>();
         bool collectMissed = _settings.TryGetTopic(out _);
@@ -1587,9 +1583,22 @@ public partial class MainWindow : Window
 
         try
         {
-            missed = await Task.Run(
-                () => _teamsInboxWatcher.PrepareAtStartup(inboxPath, launchTime, collectMissed, cancellationToken),
+            var prepared = await Task.Run(
+                () => Directory.Exists(inboxPath)
+                    ? _teamsInboxWatcher.PrepareAtStartup(inboxPath, launchTime, collectMissed, cancellationToken)
+                    : null,
                 cancellationToken);
+
+            if (prepared is null)
+            {
+                SetStatus(TeamsInboxStatus,
+                    "Configured Teams inbox folder is unavailable. Check OneDrive synchronization.",
+                    StatusKind.Warning);
+                AddLog("Teams auto-start skipped: configured inbox folder is unavailable.");
+                return;
+            }
+
+            missed = prepared;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1619,7 +1628,10 @@ public partial class MainWindow : Window
 
         try
         {
-            StartTeamsInboxMonitoring(automatic: true, held: missed, launchTime: launchTime);
+            await StartTeamsInboxMonitoringAsync(automatic: true, held: missed, launchTime: launchTime);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
@@ -1835,6 +1847,9 @@ public partial class MainWindow : Window
 
             foreach (var notification in notifications)
             {
+                if (!_isRunning || _isShuttingDown)
+                    break;
+
                 if (_seenNotificationIds.Contains(notification.Id))
                     continue;
 
@@ -1888,7 +1903,7 @@ public partial class MainWindow : Window
 
                 // Forwarded toasts must never be offered again as "missed", even if
                 // the app is killed before the next heartbeat.
-                SaveHeartbeat();
+                await SaveHeartbeatAsync();
 
                 int pending =
                     await _deliveryQueue.GetPendingCountAsync();

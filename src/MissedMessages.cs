@@ -151,7 +151,7 @@ public static class MissedMessages
         YesText: "Yes, send them",
         NoText: "No, skip them");
 
-    // The inbox worker pauses 2 s between scans; a much longer pause means the PC slept.
+    // A long gap between inbox checks means the PC slept.
     private static readonly TimeSpan SleepGap = TimeSpan.FromMinutes(2);
 
     public static bool SleptBetween(DateTimeOffset beforeUtc, DateTimeOffset afterUtc) =>

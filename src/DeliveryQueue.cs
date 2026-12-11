@@ -131,7 +131,7 @@ public sealed class DeliveryQueue
 
             try
             {
-                SaveQueueLocked();
+                await SaveQueueLockedAsync().ConfigureAwait(false);
             }
             catch
             {
@@ -193,7 +193,7 @@ public sealed class DeliveryQueue
 
             try
             {
-                SaveQueueLocked();
+                await SaveQueueLockedAsync().ConfigureAwait(false);
             }
             catch
             {
@@ -241,7 +241,7 @@ public sealed class DeliveryQueue
 
             try
             {
-                SaveQueueLocked();
+                await SaveQueueLockedAsync().ConfigureAwait(false);
             }
             catch
             {
@@ -299,7 +299,7 @@ public sealed class DeliveryQueue
 
             try
             {
-                SaveQueueLocked();
+                await SaveQueueLockedAsync().ConfigureAwait(false);
             }
             catch
             {
@@ -361,7 +361,7 @@ public sealed class DeliveryQueue
 
             try
             {
-                SaveQueueLocked();
+                await SaveQueueLockedAsync().ConfigureAwait(false);
             }
             catch
             {
@@ -376,6 +376,10 @@ public sealed class DeliveryQueue
             _gate.Release();
         }
     }
+
+    // Keep the queue gate until the durable write or rollback finishes. Serialization,
+    // DPAPI and file replacement can all block, including for callers on the WPF dispatcher.
+    private Task SaveQueueLockedAsync() => Task.Run(SaveQueueLocked);
 
     private void SaveQueueLocked()
     {

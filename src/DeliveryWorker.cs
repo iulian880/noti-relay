@@ -57,7 +57,7 @@ public sealed class DeliveryWorker
             }
 
             _started = true;
-            _workerTask = ProcessQueueAsync(_cancellation.Token);
+            _workerTask = Task.Run(() => ProcessQueueAsync(_cancellation.Token));
         }
 
         Report("Delivery worker started.");

@@ -17,9 +17,11 @@ public sealed class TeamsInboxWatcher
     private static readonly string BaselinePath =
         Path.Combine(StateDirectory, "teams-inbox-baseline.dat");
 
-    private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ChangeDebounce = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan FileStabilityDelay = TimeSpan.FromMilliseconds(250);
+    private const int MaxChangedPaths = 1000;
 
     // A file that still cannot be parsed after this many attempts (about
     // one minute at 10 s apart) is skipped instead of retried forever.
@@ -30,6 +32,10 @@ public sealed class TeamsInboxWatcher
     private readonly Action<string> _log;
     private readonly Action? _onOlderHeld;
     private readonly AsyncSignal _inboxChanged = new();
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private readonly object _changesLock = new();
+    private HashSet<string> _changedPaths = new(StringComparer.OrdinalIgnoreCase);
+    private bool _rescanRequested;
 
     private readonly HashSet<string> _processedMessageKeys;
     private readonly HashSet<string> _baselineFileNames;
@@ -122,14 +128,40 @@ public sealed class TeamsInboxWatcher
         _inboxChanged.Set();
     }
 
-    public void Start(
+    public async Task StartAsync(
         string inboxPath,
         IReadOnlyList<MissedTeamsMessage>? held = null,
-        DateTimeOffset? launchTime = null)
+        DateTimeOffset? launchTime = null,
+        CancellationToken cancellationToken = default)
     {
-        if (_workerTask is not null)
-            return;
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
 
+        try
+        {
+            if (_workerTask is not null)
+                return;
+
+            await Task.Run(
+                () => PrepareMonitoring(inboxPath, held, launchTime, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            _cancellation = new CancellationTokenSource();
+            CancellationToken workerToken = _cancellation.Token;
+            _workerTask = Task.Run(() => RunAsync(workerToken));
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
+    private void PrepareMonitoring(
+        string inboxPath,
+        IReadOnlyList<MissedTeamsMessage>? held,
+        DateTimeOffset? launchTime,
+        CancellationToken cancellationToken)
+    {
         if (string.IsNullOrWhiteSpace(inboxPath))
             throw new ArgumentException("Teams inbox path is empty.");
 
@@ -152,6 +184,7 @@ public sealed class TeamsInboxWatcher
             int ignored = 0;
             foreach (string path in existingFiles)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var info = new FileInfo(path);
 
                 if (launchTime is { } started && info.LastWriteTimeUtc >= started.UtcDateTime)
@@ -182,6 +215,7 @@ public sealed class TeamsInboxWatcher
                          "*.json",
                          SearchOption.TopDirectoryOnly))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!_baselineFileNames.Contains(Path.GetFileName(path)))
                     continue;
 
@@ -212,37 +246,48 @@ public sealed class TeamsInboxWatcher
                 "Held until you answer.");
         }
 
-        _cancellation = new CancellationTokenSource();
-
+        // Clear notifications from a previous monitoring run before watching this folder.
+        TakeChanges();
         Report("Teams inbox monitoring started: " + _inboxPath);
-
-        _workerTask = RunAsync(_cancellation.Token);
     }
 
     public async Task StopAsync()
     {
-        if (_cancellation is null)
-            return;
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_cancellation is null)
+                return;
 
-        _cancellation.Cancel();
+            _cancellation.Cancel();
+            try
+            {
+                if (_workerTask is not null)
+                    await _workerTask.ConfigureAwait(false);
+            }
+            finally
+            {
+                _cancellation.Dispose();
+                _cancellation = null;
+                _workerTask = null;
 
-        if (_workerTask is not null)
-            await _workerTask;
+                // An unanswered question lapses and will be offered again on the next start.
+                _held.Clear();
+            }
 
-        _cancellation.Dispose();
-        _cancellation = null;
-        _workerTask = null;
-
-        // An unanswered question lapses: those messages are still unsent and will be
-        // offered again on the next start.
-        _held.Clear();
-
-        Report("Teams inbox monitoring stopped.");
+            Report("Teams inbox monitoring stopped.");
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
     }
 
     private async Task RunAsync(CancellationToken cancellationToken)
     {
         using FileSystemWatcher? watcher = WatchInbox();
+        TimeSpan interval = watcher is null ? PollInterval : ReconcileInterval;
+        DateTime reconcileAtUtc = DateTime.MinValue;
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -250,11 +295,38 @@ public sealed class TeamsInboxWatcher
             {
                 await ApplyHeldDecisionAsync(cancellationToken);
 
-                TimeSpan wait = await ScanInboxAsync(cancellationToken);
+                var (paths, rescan) = TakeChanges();
+                DateTime now = DateTime.UtcNow;
+                if (rescan || now >= reconcileAtUtc)
+                {
+                    HashSet<string>? inbox = ReadInboxPaths();
+                    reconcileAtUtc = DateTime.UtcNow + (inbox is null ? PollInterval : interval);
+                    if (inbox is not null)
+                        paths = inbox;
+                }
+
+                foreach (var (path, state) in PendingFiles())
+                {
+                    if (state.ReadyAtUtc <= now)
+                        paths.Add(path);
+                }
+
+                if (paths.Count > 0)
+                    await ScanInboxAsync(paths, cancellationToken);
+
+                DateTime nextCheckUtc = PendingFiles()
+                    .Select(entry => entry.Value.ReadyAtUtc)
+                    .DefaultIfEmpty(reconcileAtUtc)
+                    .Min();
+                if (reconcileAtUtc < nextCheckUtc)
+                    nextCheckUtc = reconcileAtUtc;
+
+                double milliseconds = (nextCheckUtc - DateTime.UtcNow).TotalMilliseconds;
+                TimeSpan wait = TimeSpan.FromMilliseconds(Math.Clamp(milliseconds, 1, interval.TotalMilliseconds));
 
                 DateTimeOffset pausedUtc = DateTimeOffset.UtcNow;
 
-                // Fall back to a scan when OneDrive or the filesystem misses an event.
+                // Coalesce bursts while the periodic reconciliation covers missed events.
                 if (await _inboxChanged.WaitAsync(wait, cancellationToken))
                     await Task.Delay(ChangeDebounce, cancellationToken);
 
@@ -298,11 +370,15 @@ public sealed class TeamsInboxWatcher
             {
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
             };
-            watcher.Created += (_, _) => _inboxChanged.Set();
-            watcher.Changed += (_, _) => _inboxChanged.Set();
-            watcher.Renamed += (_, _) => _inboxChanged.Set();
-            watcher.Deleted += (_, _) => _inboxChanged.Set();
-            watcher.Error += (_, _) => _inboxChanged.Set();
+            watcher.Created += (_, e) => TrackChange(e.FullPath);
+            watcher.Changed += (_, e) => TrackChange(e.FullPath);
+            watcher.Renamed += (_, e) =>
+            {
+                TrackChange(e.OldFullPath);
+                TrackChange(e.FullPath);
+            };
+            watcher.Deleted += (_, e) => TrackChange(e.FullPath);
+            watcher.Error += (_, _) => RequestRescan();
             watcher.EnableRaisingEvents = true;
             return watcher;
         }
@@ -312,6 +388,49 @@ public sealed class TeamsInboxWatcher
             watcher?.Dispose();
             DebugTrace.Detail("Teams folder events unavailable; using periodic scans", ex);
             return null;
+        }
+    }
+
+    private void TrackChange(string path)
+    {
+        if (!string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        lock (_changesLock)
+        {
+            if (_rescanRequested)
+                return;
+
+            _changedPaths.Add(path);
+            if (_changedPaths.Count > MaxChangedPaths)
+            {
+                _changedPaths.Clear();
+                _rescanRequested = true;
+            }
+        }
+
+        _inboxChanged.Set();
+    }
+
+    private void RequestRescan()
+    {
+        lock (_changesLock)
+        {
+            _changedPaths.Clear();
+            _rescanRequested = true;
+        }
+
+        _inboxChanged.Set();
+    }
+
+    private (HashSet<string> Paths, bool Rescan) TakeChanges()
+    {
+        lock (_changesLock)
+        {
+            var changes = (_changedPaths, _rescanRequested);
+            _changedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _rescanRequested = false;
+            return changes;
         }
     }
 
@@ -413,41 +532,36 @@ public sealed class TeamsInboxWatcher
         Report($"Missed Teams messages queued: {queued}.");
     }
 
-    private async Task<TimeSpan> ScanInboxAsync(
-        CancellationToken cancellationToken)
-    {
-        string[] files;
+    private IEnumerable<KeyValuePair<string, FileState>> PendingFiles() =>
+        _fileStates.Where(entry => !entry.Value.Processed && !_held.ContainsFile(Path.GetFileName(entry.Key)));
 
+    private HashSet<string>? ReadInboxPaths()
+    {
         try
         {
-            files = Directory.GetFiles(
-                _inboxPath,
-                "*.json",
-                SearchOption.TopDirectoryOnly);
+            var present = new HashSet<string>(
+                Directory.GetFiles(_inboxPath, "*.json", SearchOption.TopDirectoryOnly),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (string oldPath in _fileStates.Keys.Where(path => !present.Contains(path)).ToList())
+                _fileStates.Remove(oldPath);
+
+            return present;
         }
         catch (Exception ex)
         {
             DebugTrace.Detail("Cannot scan Teams inbox", ex);
             Report("Cannot scan Teams inbox: " + ex.Message);
-            return ScanInterval;
+            return null;
         }
+    }
 
-        var presentFiles = new HashSet<string>(
-            files,
-            StringComparer.OrdinalIgnoreCase);
-
+    private async Task ScanInboxAsync(IEnumerable<string> paths, CancellationToken cancellationToken)
+    {
         _scanHeld = 0;
         _scanSkipped = 0;
-        DateTime nextCheckUtc = DateTime.MaxValue;
 
-        foreach (string oldPath in _fileStates.Keys
-                     .Where(path => !presentFiles.Contains(path))
-                     .ToList())
-        {
-            _fileStates.Remove(oldPath);
-        }
-
-        foreach (string path in files)
+        foreach (string path in paths)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -456,7 +570,10 @@ public sealed class TeamsInboxWatcher
                 var info = new FileInfo(path);
 
                 if (!info.Exists)
+                {
+                    _fileStates.Remove(path);
                     continue;
+                }
 
                 // From before monitoring started: waits for the user's answer.
                 if (_held.ContainsFile(info.Name))
@@ -492,19 +609,9 @@ public sealed class TeamsInboxWatcher
                     state.RetryAfterUtc = DateTime.MinValue;
                 }
 
-                if (state.Processed)
-                    continue;
-
                 // Two observations must be separated in time even during a burst of file events.
-                DateTime readyUtc = state.StableAfterUtc > state.RetryAfterUtc
-                    ? state.StableAfterUtc
-                    : state.RetryAfterUtc;
-                if (readyUtc > DateTime.UtcNow)
-                {
-                    if (readyUtc < nextCheckUtc)
-                        nextCheckUtc = readyUtc;
+                if (state.Processed || state.ReadyAtUtc > DateTime.UtcNow)
                     continue;
-                }
 
                 await ProcessFileAsync(
                     path,
@@ -518,6 +625,9 @@ public sealed class TeamsInboxWatcher
             }
             catch (Exception ex)
             {
+                if (_fileStates.TryGetValue(path, out FileState? state))
+                    state.RetryAfterUtc = DateTime.UtcNow.AddSeconds(10);
+
                 DebugTrace.Detail(
                     $"Teams file processing error ({Path.GetFileName(path)})", ex);
 
@@ -549,8 +659,6 @@ public sealed class TeamsInboxWatcher
             }
         }
 
-        double milliseconds = (nextCheckUtc - DateTime.UtcNow).TotalMilliseconds;
-        return TimeSpan.FromMilliseconds(Math.Clamp(milliseconds, 1, ScanInterval.TotalMilliseconds));
     }
 
     private async Task ProcessFileAsync(
@@ -995,6 +1103,7 @@ public sealed class TeamsInboxWatcher
         public DateTime RetryAfterUtc { get; set; }
         public DateTime LastErrorLoggedUtc { get; set; }
         public int FailedAttempts { get; set; }
+        public DateTime ReadyAtUtc => StableAfterUtc > RetryAfterUtc ? StableAfterUtc : RetryAfterUtc;
 
         public FileState(long length, DateTime lastWriteTimeUtc)
         {

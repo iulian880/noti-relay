@@ -19,6 +19,9 @@ public sealed class AppSettings
     private static readonly string CorruptBackupPath =
         Path.Combine(SettingsDirectory, "settings.corrupt.json");
 
+    private static readonly JsonSerializerOptions SettingsJson = new() { WriteIndented = true };
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
+
     public string ProtectedTopic { get; set; } = string.Empty;
 
     // Local synchronized OneDrive folder containing Teams JSON messages.
@@ -136,8 +139,9 @@ public sealed class AppSettings
     {
         topic = string.Empty;
 
-        if (ProtectedCategoryTopics is null ||
-            !ProtectedCategoryTopics.TryGetValue(category.ToString(), out string? stored) ||
+        var topics = ProtectedCategoryTopics;
+        if (topics is null ||
+            !topics.TryGetValue(category.ToString(), out string? stored) ||
             string.IsNullOrWhiteSpace(stored))
         {
             return false;
@@ -178,27 +182,26 @@ public sealed class AppSettings
     /// <summary>Saves a category's own topic (already validated); null or empty removes it.</summary>
     public void SaveCategoryTopic(NotificationCategory category, string? topic)
     {
-        ProtectedCategoryTopics ??= new Dictionary<string, string>();
+        var previous = ProtectedCategoryTopics ?? new Dictionary<string, string>();
+        var updated = new Dictionary<string, string>(previous);
 
         string key = category.ToString();
-        bool had = ProtectedCategoryTopics.TryGetValue(key, out string? previous);
 
         if (string.IsNullOrWhiteSpace(topic))
-            ProtectedCategoryTopics.Remove(key);
+            updated.Remove(key);
         else
-            ProtectedCategoryTopics[key] = Protect(topic);
+            updated[key] = Protect(topic);
 
+        // Watchers read the settings on background threads. Publish a new dictionary
+        // instead of modifying one a watcher may already be reading.
+        ProtectedCategoryTopics = updated;
         try
         {
             Save();
         }
         catch
         {
-            if (had)
-                ProtectedCategoryTopics[key] = previous!;
-            else
-                ProtectedCategoryTopics.Remove(key);
-
+            ProtectedCategoryTopics = previous;
             throw;
         }
     }
@@ -235,10 +238,11 @@ public sealed class AppSettings
 
     public string GetTopic()
     {
-        if (string.IsNullOrWhiteSpace(ProtectedTopic))
+        string stored = ProtectedTopic;
+        if (string.IsNullOrWhiteSpace(stored))
             return string.Empty;
 
-        byte[] encrypted = Convert.FromBase64String(ProtectedTopic);
+        byte[] encrypted = Convert.FromBase64String(stored);
         byte[] plain = ProtectedData.Unprotect(
             encrypted, null, DataProtectionScope.CurrentUser);
 
@@ -280,11 +284,35 @@ public sealed class AppSettings
     /// </summary>
     public void Save()
     {
-        Directory.CreateDirectory(SettingsDirectory);
+        _saveGate.Wait();
+        try
+        {
+            WriteSettingsFile(JsonSerializer.Serialize(this, SettingsJson));
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
+    }
 
-        string json = JsonSerializer.Serialize(
-            this,
-            new JsonSerializerOptions { WriteIndented = true });
+    internal async Task SaveAsync()
+    {
+        // Capture the settings on their owning thread, and serialize disk writes with Save().
+        string json = JsonSerializer.Serialize(this, SettingsJson);
+        await _saveGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() => WriteSettingsFile(json)).ConfigureAwait(false);
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
+    }
+
+    private static void WriteSettingsFile(string json)
+    {
+        Directory.CreateDirectory(SettingsDirectory);
 
         string tempPath = SettingsPath + ".tmp";
 
