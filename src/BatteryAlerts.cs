@@ -16,7 +16,7 @@ public sealed class BatteryAlerts
 
     private readonly HashSet<int> _armed = new(Thresholds);
 
-    /// <summary>Returns the alert to send for this reading, or null.</summary>
+    /// <summary>Returns the due alert for this reading. It stays armed until queued.</summary>
     public BatteryAlert? Update(int percent, bool onBattery)
     {
         if (percent is < 0 or > 100)
@@ -40,14 +40,14 @@ public sealed class BatteryAlerts
 
         int hit = reached.Min();
 
-        // Passing a threshold also passes every higher one.
-        foreach (int threshold in Thresholds.Where(threshold => threshold >= hit))
-            _armed.Remove(threshold);
-
         return hit <= 10
             ? new BatteryAlert(hit, percent, $"Laptop battery critical: {percent}%",
                 "Not charging. Plug in now, or the laptop will soon go to sleep.", "urgent")
             : new BatteryAlert(hit, percent, $"Laptop battery low: {percent}%",
                 "Not charging. Plug in soon.", "high");
     }
+
+    // Queuing the critical alert also covers the higher threshold.
+    internal void MarkQueued(BatteryAlert alert) =>
+        _armed.RemoveWhere(threshold => threshold >= alert.Threshold);
 }

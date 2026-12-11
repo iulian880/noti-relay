@@ -15,6 +15,7 @@ public class BatteryAlertsTests
         Assert.Equal(30, low?.Threshold);
         Assert.Equal("Laptop battery low: 30%", low?.Title);
         Assert.Equal("high", low?.Priority);
+        alerts.MarkQueued(low!);
 
         Assert.Null(alerts.Update(29, onBattery: true));
         Assert.Null(alerts.Update(11, onBattery: true));
@@ -23,6 +24,7 @@ public class BatteryAlertsTests
         Assert.Equal(10, critical?.Threshold);
         Assert.Equal("Laptop battery critical: 10%", critical?.Title);
         Assert.Equal("urgent", critical?.Priority);
+        alerts.MarkQueued(critical!);
 
         Assert.Null(alerts.Update(5, onBattery: true));
     }
@@ -32,7 +34,9 @@ public class BatteryAlertsTests
     {
         var alerts = new BatteryAlerts();
 
-        Assert.NotNull(alerts.Update(30, onBattery: true));
+        BatteryAlert? low = alerts.Update(30, onBattery: true);
+        Assert.NotNull(low);
+        alerts.MarkQueued(low);
         Assert.Null(alerts.Update(31, onBattery: true));
         Assert.Null(alerts.Update(30, onBattery: true));
         Assert.Null(alerts.Update(33, onBattery: true));
@@ -44,8 +48,20 @@ public class BatteryAlertsTests
     {
         var alerts = new BatteryAlerts();
 
-        Assert.Equal(10, alerts.Update(8, onBattery: true)?.Threshold);
+        BatteryAlert? critical = alerts.Update(8, onBattery: true);
+        Assert.Equal(10, critical?.Threshold);
+        alerts.MarkQueued(critical!);
         Assert.Null(alerts.Update(7, onBattery: true));
+        Assert.Null(alerts.Update(12, onBattery: true));
+    }
+
+    [Fact]
+    public void AlertRemainsDueWhenItHasNotBeenQueued()
+    {
+        var alerts = new BatteryAlerts();
+
+        Assert.Equal(10, alerts.Update(9, onBattery: true)?.Threshold);
+        Assert.Equal(10, alerts.Update(8, onBattery: true)?.Threshold);
     }
 
     [Fact]
@@ -54,7 +70,9 @@ public class BatteryAlertsTests
         var alerts = new BatteryAlerts();
 
         Assert.Null(alerts.Update(20, onBattery: false));
-        Assert.Equal(30, alerts.Update(20, onBattery: true)?.Threshold);
+        BatteryAlert? low = alerts.Update(20, onBattery: true);
+        Assert.Equal(30, low?.Threshold);
+        alerts.MarkQueued(low!);
 
         // Charged a little, unplugged again: still the same low episode.
         Assert.Null(alerts.Update(33, onBattery: false));

@@ -5,6 +5,8 @@ namespace NotiRelay;
 
 public sealed class DeliveryWorker
 {
+    private static readonly TimeSpan BackoffRecheckInterval = TimeSpan.FromSeconds(15);
+
     private readonly DeliveryQueue _queue;
     private readonly HttpClient _httpClient;
     private readonly Action<string> _log;
@@ -92,11 +94,21 @@ public sealed class DeliveryWorker
             {
                 try
                 {
-                    // Held (launch question or Stop sending), ntfy.sh unreachable, or pacing
-                    // after a 429: wait instead of taking the next item.
-                    if (!_gate.IsOpen ||
-                        DateTime.UtcNow < _outage.PausedUntilUtc ||
-                        DateTime.UtcNow < _throttle.NextSendUtc)
+                    DateTime nextSendUtc = _outage.PausedUntilUtc > _throttle.NextSendUtc
+                        ? _outage.PausedUntilUtc
+                        : _throttle.NextSendUtc;
+                    TimeSpan remaining = nextSendUtc - DateTime.UtcNow;
+
+                    if (remaining > TimeSpan.Zero)
+                    {
+                        // Recheck long pauses periodically in case the clock changes or the PC sleeps.
+                        await Task.Delay(
+                            remaining < BackoffRecheckInterval ? remaining : BackoffRecheckInterval,
+                            cancellationToken);
+                        continue;
+                    }
+
+                    if (!_gate.IsOpen)
                     {
                         await Task.Delay(250, cancellationToken);
                         continue;
@@ -127,7 +139,7 @@ public sealed class DeliveryWorker
                             item.Priority,
                             cancellationToken);
 
-                        await _queue.MarkSentAsync(item.Id);
+                        await SaveDeliveryConfirmationAsync(item.Id, cancellationToken);
 
                         DebugTrace.Line(
                             $"Delivered queue item {item.Id} in {watch.ElapsedMilliseconds} ms " +
@@ -232,6 +244,25 @@ public sealed class DeliveryWorker
         finally
         {
             Report("Delivery worker stopped.");
+        }
+    }
+
+    private async Task SaveDeliveryConfirmationAsync(string id, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            try
+            {
+                await _queue.MarkSentAsync(id);
+                return;
+            }
+            catch (Exception ex)
+            {
+                // ntfy already accepted the message. Retry the local write only.
+                DebugTrace.Detail("Could not save confirmation of delivery", ex);
+                Report("Notification sent; could not save its delivery status locally. Retrying the save.");
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+            }
         }
     }
 

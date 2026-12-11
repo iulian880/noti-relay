@@ -132,7 +132,8 @@ public sealed class BatteryWatcher
         _status($"Battery {percent}%, {(onBattery ? "on battery" : "plugged in")}. " +
                 "Alerts at 30% and 10%.");
 
-        BatteryAlert? alert = _alerts.Update(percent, onBattery);
+        BatteryAlerts alerts = _alerts;
+        BatteryAlert? alert = alerts.Update(percent, onBattery);
 
         if (alert is null)
             return;
@@ -144,6 +145,7 @@ public sealed class BatteryWatcher
             alert.Priority,
             _getTopic());
 
+        alerts.MarkQueued(alert);
         _log($"Power & battery: low-battery alert queued ({alert.Threshold}%).");
     }
 }

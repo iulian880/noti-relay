@@ -639,10 +639,13 @@ public sealed class TeamsInboxWatcher
             DebugTrace.Detail(
                 $"Teams file will be retried ({Path.GetFileName(path)})", ex);
 
+            // Read and queue failures can recover while the file remains unchanged.
+            // Only invalid content uses up the file's parsing attempts.
             RetryLater(
                 state,
                 ex.GetType().Name + ": " + ex.Message,
-                path);
+                path,
+                countAttempt: false);
         }
     }
 

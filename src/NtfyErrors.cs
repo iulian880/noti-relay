@@ -14,10 +14,12 @@ public static class NtfyErrors
     {
         TaskCanceledException or TimeoutException =>
             "ntfy.sh did not answer within 15 seconds",
-        HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } =>
-            "ntfy.sh rate limit reached (429)",
         HttpRequestException { StatusCode: HttpStatusCode.ProxyAuthenticationRequired } =>
             "the network proxy asked for sign-in (407)",
+        HttpRequestException { HttpRequestError: HttpRequestError.ProxyTunnelError, StatusCode: { } status } =>
+            $"the network proxy refused the connection ({(int)status} {status})",
+        HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } =>
+            "ntfy.sh rate limit reached (429)",
         HttpRequestException { StatusCode: { } status } =>
             $"ntfy.sh answered {(int)status} ({status})",
         HttpRequestException http =>
@@ -27,20 +29,27 @@ public static class NtfyErrors
 
     /// <summary>ntfy.sh is asking to slow down (429); the message itself is fine.</summary>
     public static bool IsRateLimit(Exception ex) =>
-        ex is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests };
+        ex is HttpRequestException
+        {
+            StatusCode: HttpStatusCode.TooManyRequests,
+            HttpRequestError: not HttpRequestError.ProxyTunnelError
+        };
 
     public static bool IsOutage(Exception ex) => ex switch
     {
         TaskCanceledException or TimeoutException => true,
+        HttpRequestException { HttpRequestError: HttpRequestError.ProxyTunnelError } => true,
         HttpRequestException { StatusCode: { } status } => !IsRequestSpecific(status),
         HttpRequestException => true,
         _ => false
     };
 
-    // Only these say something about the individual message; anything else
-    // (network, proxy, rate limit, server errors, access) affects every item.
+    // The response can depend on the message or its topic. Other topics may still work.
     private static bool IsRequestSpecific(HttpStatusCode status) =>
         status is HttpStatusCode.BadRequest
+            or HttpStatusCode.Unauthorized
+            or HttpStatusCode.Forbidden
+            or HttpStatusCode.NotFound
             or HttpStatusCode.RequestEntityTooLarge
             or HttpStatusCode.RequestUriTooLong
             or HttpStatusCode.UnprocessableEntity;

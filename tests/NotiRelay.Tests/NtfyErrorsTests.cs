@@ -42,7 +42,9 @@ public class NtfyErrorsTests
     [InlineData(HttpStatusCode.TooManyRequests, "ntfy.sh rate limit reached (429)", true)]
     [InlineData(HttpStatusCode.ServiceUnavailable, "ntfy.sh answered 503 (ServiceUnavailable)", true)]
     [InlineData(HttpStatusCode.ProxyAuthenticationRequired, "the network proxy asked for sign-in (407)", true)]
-    [InlineData(HttpStatusCode.Forbidden, "ntfy.sh answered 403 (Forbidden)", true)]
+    [InlineData(HttpStatusCode.Unauthorized, "ntfy.sh answered 401 (Unauthorized)", false)]
+    [InlineData(HttpStatusCode.Forbidden, "ntfy.sh answered 403 (Forbidden)", false)]
+    [InlineData(HttpStatusCode.NotFound, "ntfy.sh answered 404 (NotFound)", false)]
     [InlineData(HttpStatusCode.BadRequest, "ntfy.sh answered 400 (BadRequest)", false)]
     [InlineData(HttpStatusCode.RequestEntityTooLarge, "ntfy.sh answered 413 (RequestEntityTooLarge)", false)]
     public void HttpStatus_IsDescribed_AndOnlyRequestErrorsAreItemSpecific(
@@ -52,6 +54,19 @@ public class NtfyErrorsTests
 
         Assert.Equal(expected, NtfyErrors.Describe(ex));
         Assert.Equal(outage, NtfyErrors.IsOutage(ex));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public void ProxyTunnelRefusal_IsNotATopicOrNtfyRateLimitError(HttpStatusCode status)
+    {
+        var ex = new HttpRequestException(
+            HttpRequestError.ProxyTunnelError, "CONNECT was refused.", statusCode: status);
+
+        Assert.True(NtfyErrors.IsOutage(ex));
+        Assert.False(NtfyErrors.IsRateLimit(ex));
+        Assert.Contains("proxy", NtfyErrors.Describe(ex));
     }
 
     [Fact]
