@@ -4,21 +4,6 @@ using System.Text.Json;
 
 namespace NotiRelay;
 
-public sealed record QueuedNotification
-{
-    public string Id { get; init; } = string.Empty;
-    public string Message { get; init; } = string.Empty;
-    public string Title { get; init; } = string.Empty;
-    public string Priority { get; init; } = "urgent";
-    public string Topic { get; init; } = string.Empty;
-
-    public DateTime CreatedAtUtc { get; init; }
-    public DateTime NextAttemptUtc { get; init; }
-
-    public int Attempts { get; init; }
-    public string LastError { get; init; } = string.Empty;
-}
-
 /// <summary>The queue at one moment: item ids and the oldest item's creation time.</summary>
 public sealed record PendingSnapshot(IReadOnlyList<string> Ids, DateTime? OldestCreatedUtc)
 {
@@ -103,7 +88,8 @@ public sealed class DeliveryQueue
         string message,
         string title,
         string priority,
-        string topic)
+        string topic,
+        DeliveryOrigin? origin = null)
     {
         if (string.IsNullOrWhiteSpace(id))
             throw new ArgumentException("Queue ID cannot be empty.");
@@ -127,6 +113,7 @@ public sealed class DeliveryQueue
                     "Delivery queue is full. Pending notifications were not discarded.");
             }
 
+            DateTime now = DateTime.UtcNow;
             var item = new QueuedNotification
             {
                 Id = id,
@@ -134,8 +121,9 @@ public sealed class DeliveryQueue
                 Title = title,
                 Priority = priority,
                 Topic = topic,
-                CreatedAtUtc = DateTime.UtcNow,
-                NextAttemptUtc = DateTime.UtcNow,
+                CreatedAtUtc = now,
+                NextAttemptUtc = now,
+                Origin = origin,
                 Attempts = 0
             };
 
@@ -279,6 +267,53 @@ public sealed class DeliveryQueue
         {
             _gate.Release();
         }
+    }
+
+    internal async Task<IReadOnlyList<PendingDelivery>> GetPendingDeliveriesAsync(CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+
+        try
+        {
+            return _items.OrderBy(item => item.CreatedAtUtc).Select(DeliveryActivity.Pending).ToArray();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    internal async Task<bool> ScheduleRetryEarlierAsync(string id, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+
+        try
+        {
+            int index = _items.FindIndex(item => item.Id == id);
+            DateTime now = DateTime.UtcNow;
+            if (index < 0 || _items[index].Attempts == 0 || _items[index].NextAttemptUtc <= now)
+                return false;
+
+            QueuedNotification previous = _items[index];
+            _items[index] = previous with { NextAttemptUtc = now };
+
+            try
+            {
+                SaveQueueLocked();
+            }
+            catch
+            {
+                _items[index] = previous;
+                throw;
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        _enqueued.Set();
+        return true;
     }
 
     public async Task<PendingSnapshot> GetPendingSnapshotAsync()

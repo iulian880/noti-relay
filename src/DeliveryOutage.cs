@@ -15,6 +15,16 @@ public sealed class DeliveryOutage
     private string? _lastReason;
 
     public DateTime PausedUntilUtc { get; private set; } = DateTime.MinValue;
+    internal string? LastReason => _lastReason;
+
+    internal bool TryRetryEarlier(DateTime nowUtc)
+    {
+        if (PausedUntilUtc <= nowUtc)
+            return false;
+
+        PausedUntilUtc = nowUtc;
+        return true;
+    }
 
     /// <summary>Returns a log line, or null when this failure adds nothing new.</summary>
     public string? RecordFailure(string reason, int pendingCount, DateTime nowUtc)

@@ -127,6 +127,7 @@ public sealed class BatteryWatcher
         }
 
         int percent = PowerManager.RemainingChargePercent;
+        DateTimeOffset detectedAtUtc = DateTimeOffset.UtcNow;
         bool onBattery = status == BatteryStatus.Discharging;
 
         _status($"Battery {percent}%, {(onBattery ? "on battery" : "plugged in")}. " +
@@ -143,7 +144,8 @@ public sealed class BatteryWatcher
             alert.Body,
             alert.Title,
             alert.Priority,
-            _getTopic());
+            _getTopic(),
+            new DeliveryOrigin(NotificationCategory.Battery, detectedAtUtc));
 
         alerts.MarkQueued(alert);
         _log($"Power & battery: low-battery alert queued ({alert.Threshold}%).");

@@ -13,7 +13,10 @@ public sealed record TeamsInboxMessage(
     string Text,
     DateTimeOffset? CreatedAt,
     string WebUrl,
-    string MessageType);
+    string MessageType)
+{
+    public DateTimeOffset? DetectedAtUtc { get; init; }
+}
 
 public static class TeamsMessageParser
 {

@@ -31,6 +31,7 @@ internal static class TeamsInboxStartup
                 if (!info.Exists || info.LinkTarget is not null)
                     continue;
 
+                DateTimeOffset detectedAtUtc = DateTimeOffset.UtcNow;
                 long length = info.Length;
                 DateTimeOffset fileTime = new(info.LastWriteTimeUtc);
                 TeamsMessageParser.TryParse(
@@ -60,7 +61,7 @@ internal static class TeamsInboxStartup
                 }
 
                 if (collectRecentMessages && message is not null)
-                    recentMessages.Add((info.Name, message, fileTime));
+                    recentMessages.Add((info.Name, message with { DetectedAtUtc = detectedAtUtc }, fileTime));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

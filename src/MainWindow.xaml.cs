@@ -84,6 +84,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _heartbeatTimer;
 
     private readonly List<MissedOutlookToast> _missedOutlook = new();
+    private DeliveryQueueWindow? _deliveryQueueWindow;
 
     // Older Teams messages that show up after launch are asked about once the inbox has
     // been quiet for a few seconds, so a OneDrive sync burst gives one question, not many.
@@ -92,7 +93,8 @@ public partial class MainWindow : Window
     // One warning prompt at a time (launch question, Resume sending, older Teams messages).
     private bool _promptOpen;
 
-    private sealed record MissedOutlookToast(string Text, DateTimeOffset CreatedAt, string QueueId);
+    private sealed record MissedOutlookToast(
+        string Text, DateTimeOffset CreatedAt, DateTimeOffset DetectedAtUtc, string QueueId);
 
     private enum StatusKind { Neutral, Success, Warning, Error }
 
@@ -260,7 +262,7 @@ public partial class MainWindow : Window
     // MESSAGES MISSED WHILE THE APP WAS CLOSED
     // ==========================================
 
-    private void TryCaptureMissedOutlook(UserNotification item)
+    private void TryCaptureMissedOutlook(UserNotification item, DateTimeOffset detectedAtUtc)
     {
         try
         {
@@ -278,6 +280,7 @@ public partial class MainWindow : Window
             _missedOutlook.Add(new MissedOutlookToast(
                 text,
                 item.CreationTime,
+                detectedAtUtc,
                 $"{item.Id}:{item.CreationTime.UtcDateTime.Ticks}"));
         }
         catch (Exception ex)
@@ -948,7 +951,8 @@ public partial class MainWindow : Window
                         nowLocal),
                     MissedMessages.Title("OUTLOOK"),
                     "urgent",
-                    topic);
+                    topic,
+                    new DeliveryOrigin(NotificationCategory.Outlook, toast.DetectedAtUtc, toast.CreatedAt));
             }
 
             AddLog($"Missed Outlook notifications queued: {toasts.Count}.");
@@ -1014,6 +1018,8 @@ public partial class MainWindow : Window
             null,
             (_, _) => RestoreFromTray());
 
+        menu.Items.Add("Delivery queue", null, (_, _) => ShowDeliveryQueue());
+
         _traySendingItem = new System.Windows.Forms.ToolStripMenuItem(
             "Stop sending",
             null,
@@ -1043,6 +1049,35 @@ public partial class MainWindow : Window
     {
         if (WindowState == WindowState.Minimized)
             Hide();
+    }
+
+    private void DeliveryQueue_Click(object sender, RoutedEventArgs e) => ShowDeliveryQueue();
+
+    private void ShowDeliveryQueue()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(ShowDeliveryQueue));
+            return;
+        }
+
+        if (_isShuttingDown)
+            return;
+
+        if (_deliveryQueueWindow is null)
+        {
+            var window = new DeliveryQueueWindow(_deliveryWorker);
+            _deliveryQueueWindow = window;
+            window.Closed += (_, _) => _deliveryQueueWindow = null;
+            window.Show();
+        }
+        else
+        {
+            if (_deliveryQueueWindow.WindowState == WindowState.Minimized)
+                _deliveryQueueWindow.WindowState = WindowState.Normal;
+
+            _deliveryQueueWindow.Activate();
+        }
     }
 
     private void RestoreFromTray()
@@ -1077,6 +1112,7 @@ public partial class MainWindow : Window
 
         _isShuttingDown = true;
         _startupCancellation.Cancel();
+        _deliveryQueueWindow?.Close();
 
         _heartbeatTimer.Stop();
         SaveHeartbeat();
@@ -1730,6 +1766,7 @@ public partial class MainWindow : Window
             // "send what you missed?" question.
             var current = await _listener.GetNotificationsAsync(
                 NotificationKinds.Toast);
+            DateTimeOffset detectedAtUtc = DateTimeOffset.UtcNow;
 
             _seenNotificationIds.Clear();
             _missedOutlook.Clear();
@@ -1739,7 +1776,7 @@ public partial class MainWindow : Window
                 _seenNotificationIds.Add(item.Id);
 
                 if (captureMissed)
-                    TryCaptureMissedOutlook(item);
+                    TryCaptureMissedOutlook(item, detectedAtUtc);
             }
 
             _isRunning = true;
@@ -1794,6 +1831,7 @@ public partial class MainWindow : Window
             var notifications =
                 await _listener.GetNotificationsAsync(
                     NotificationKinds.Toast);
+            DateTimeOffset detectedAtUtc = DateTimeOffset.UtcNow;
 
             foreach (var notification in notifications)
             {
@@ -1843,7 +1881,8 @@ public partial class MainWindow : Window
                     payload,
                     title,
                     "urgent",
-                    topic);
+                    topic,
+                    new DeliveryOrigin(NotificationCategory.Outlook, detectedAtUtc, notification.CreationTime));
 
                 _seenNotificationIds.Add(notification.Id);
 

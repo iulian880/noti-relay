@@ -142,6 +142,7 @@ public sealed class CalendarWatcher
             return;
         }
 
+        var origin = new DeliveryOrigin(NotificationCategory.Calendar, DateTimeOffset.UtcNow);
         ReportStatus($"watching the Outlook calendar (next {WindowDays} days).");
         DebugTrace.Line($"Outlook calendar read: {meetings.Count} entries.");
 
@@ -163,7 +164,8 @@ public sealed class CalendarWatcher
                     $"cal:{change.Kind}:{change.Meeting.Key}:{DateTime.UtcNow.Ticks}",
                     CalendarNotifications.ChangeBody(change, now),
                     CalendarNotifications.ChangeTitle(change),
-                    "high");
+                    "high",
+                    origin);
 
                 _log($"Calendar: meeting {change.Kind.ToString().ToLowerInvariant()}, notification queued.");
             }
@@ -185,7 +187,8 @@ public sealed class CalendarWatcher
                     $"cal:agenda:{now:yyyyMMdd}",
                     CalendarNotifications.AgendaBody(agenda),
                     CalendarNotifications.AgendaTitle(agenda.Count, now, AgendaTime),
-                    "default");
+                    "default",
+                    origin);
 
                 _log($"Calendar: today's agenda queued ({agenda.Count} entries).");
             }
@@ -203,7 +206,8 @@ public sealed class CalendarWatcher
                 "cal:reminder:" + key,
                 CalendarNotifications.ReminderBody(meeting),
                 CalendarNotifications.ReminderTitle(meeting, now),
-                "urgent");
+                "urgent",
+                origin);
 
             state.MarkReminderSent(key, DateTime.UtcNow);
             changed = true;
@@ -228,8 +232,8 @@ public sealed class CalendarWatcher
         }
     }
 
-    private Task EnqueueAsync(string id, string body, string title, string priority) =>
-        _queue.EnqueueAsync(id, body, title, priority, _getTopic());
+    private Task EnqueueAsync(string id, string body, string title, string priority, DeliveryOrigin origin) =>
+        _queue.EnqueueAsync(id, body, title, priority, _getTopic(), origin);
 
     // One line per change of status, not one per scan.
     private void ReportStatus(string status)

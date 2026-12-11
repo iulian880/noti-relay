@@ -389,7 +389,8 @@ public sealed class TeamsInboxWatcher
                     MissedMessages.Body(message.Text, missed.SortTimeUtc.LocalDateTime, nowLocal),
                     MissedMessages.Title(sender),
                     "high",
-                    topic);
+                    topic,
+                    new DeliveryOrigin(NotificationCategory.Teams, message.DetectedAtUtc, message.CreatedAt));
 
                 _processedMessageKeys.Add(missed.Key);
 
@@ -479,9 +480,13 @@ public sealed class TeamsInboxWatcher
                 else if (state.Length != info.Length ||
                          state.LastWriteTimeUtc != info.LastWriteTimeUtc)
                 {
+                    DateTimeOffset now = DateTimeOffset.UtcNow;
+                    if (state.Processed)
+                        state.DetectedAtUtc = now;
+
                     state.Length = info.Length;
                     state.LastWriteTimeUtc = info.LastWriteTimeUtc;
-                    state.StableAfterUtc = DateTime.UtcNow + FileStabilityDelay;
+                    state.StableAfterUtc = now.UtcDateTime + FileStabilityDelay;
                     state.Processed = false;
                     state.FailedAttempts = 0;
                     state.RetryAfterUtc = DateTime.MinValue;
@@ -586,6 +591,8 @@ public sealed class TeamsInboxWatcher
                 return;
             }
 
+            message = message with { DetectedAtUtc = state.DetectedAtUtc };
+
             // Written before monitoring started (OneDrive synced it late, or the PC slept):
             // never sent without asking.
             DateTimeOffset writtenUtc =
@@ -629,7 +636,8 @@ public sealed class TeamsInboxWatcher
                 payload,
                 title,
                 "high",
-                topic);
+                topic,
+                new DeliveryOrigin(NotificationCategory.Teams, message.DetectedAtUtc, message.CreatedAt));
 
             // Persist processed ID after the durable queue operation.
             _processedMessageKeys.Add(messageKey);
@@ -981,7 +989,8 @@ public sealed class TeamsInboxWatcher
     {
         public long Length { get; set; }
         public DateTime LastWriteTimeUtc { get; set; }
-        public DateTime StableAfterUtc { get; set; } = DateTime.UtcNow + FileStabilityDelay;
+        public DateTimeOffset DetectedAtUtc { get; set; }
+        public DateTime StableAfterUtc { get; set; }
         public bool Processed { get; set; }
         public DateTime RetryAfterUtc { get; set; }
         public DateTime LastErrorLoggedUtc { get; set; }
@@ -991,6 +1000,8 @@ public sealed class TeamsInboxWatcher
         {
             Length = length;
             LastWriteTimeUtc = lastWriteTimeUtc;
+            DetectedAtUtc = DateTimeOffset.UtcNow;
+            StableAfterUtc = DetectedAtUtc.UtcDateTime + FileStabilityDelay;
         }
     }
 }

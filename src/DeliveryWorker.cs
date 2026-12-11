@@ -6,6 +6,7 @@ namespace NotiRelay;
 public sealed class DeliveryWorker
 {
     private static readonly TimeSpan BackoffRecheckInterval = TimeSpan.FromSeconds(15);
+    private const int RecentDeliveryLimit = 30;
 
     private readonly DeliveryQueue _queue;
     private readonly HttpClient _httpClient;
@@ -15,12 +16,20 @@ public sealed class DeliveryWorker
     private readonly CancellationTokenSource _cancellation = new();
     private readonly object _lifecycleLock = new();
 
-    // Used only by the worker loop.
+    private readonly object _activityLock = new();
     private readonly DeliveryOutage _outage = new();
     private readonly DeliveryThrottle _throttle = new();
+    private readonly AsyncSignal _retryRequested = new();
+    private readonly Queue<DeliveryMeasurement> _recent = new();
+    private string? _activeId;
+    private bool _savingConfirmation;
 
     private Task? _workerTask;
     private bool _started;
+
+    private DateTime TransportReadyUtc => _outage.PausedUntilUtc > _throttle.NextSendUtc
+        ? _outage.PausedUntilUtc
+        : _throttle.NextSendUtc;
 
     public DeliveryWorker(
         DeliveryQueue queue,
@@ -85,6 +94,55 @@ public sealed class DeliveryWorker
         }
     }
 
+    internal async Task<DeliveryActivitySnapshot> GetActivityAsync(CancellationToken cancellationToken)
+    {
+        IReadOnlyList<PendingDelivery> pending = await _queue.GetPendingDeliveriesAsync(cancellationToken);
+
+        lock (_activityLock)
+        {
+            DateTime readyUtc = TransportReadyUtc;
+            DateTimeOffset? readyAt = readyUtc > DateTime.UtcNow ? DeliveryActivity.AsUtc(readyUtc) : null;
+            string? reason = null;
+            if (readyAt.HasValue)
+            {
+                reason = _outage.PausedUntilUtc >= _throttle.NextSendUtc
+                    ? _outage.LastReason
+                    : "ntfy rate limit (429)";
+            }
+
+            return new DeliveryActivitySnapshot(
+                pending, _recent.Reverse().ToArray(), _activeId, _savingConfirmation,
+                !_gate.IsOpen, readyAt, reason);
+        }
+    }
+
+    internal async Task<bool> RetryEarlierAsync(string id, CancellationToken cancellationToken)
+    {
+        if (!_gate.IsOpen || _cancellation.IsCancellationRequested)
+            return false;
+
+        lock (_activityLock)
+        {
+            if (_activeId == id)
+                return false;
+        }
+
+        if (!await _queue.ScheduleRetryEarlierAsync(id, cancellationToken))
+            return false;
+
+        bool retryOutage;
+        lock (_activityLock)
+        {
+            DateTime now = DateTime.UtcNow;
+            retryOutage = _gate.IsOpen && _throttle.NextSendUtc <= now && _outage.TryRetryEarlier(now);
+        }
+
+        if (retryOutage)
+            _retryRequested.Set();
+
+        return true;
+    }
+
     private async Task ProcessQueueAsync(
         CancellationToken cancellationToken)
     {
@@ -94,15 +152,14 @@ public sealed class DeliveryWorker
             {
                 try
                 {
-                    DateTime nextSendUtc = _outage.PausedUntilUtc > _throttle.NextSendUtc
-                        ? _outage.PausedUntilUtc
-                        : _throttle.NextSendUtc;
-                    TimeSpan remaining = nextSendUtc - DateTime.UtcNow;
+                    TimeSpan remaining;
+                    lock (_activityLock)
+                        remaining = TransportReadyUtc - DateTime.UtcNow;
 
                     if (remaining > TimeSpan.Zero)
                     {
                         // Recheck long pauses periodically in case the clock changes or the PC sleeps.
-                        await Task.Delay(
+                        await _retryRequested.WaitAsync(
                             remaining < BackoffRecheckInterval ? remaining : BackoffRecheckInterval,
                             cancellationToken);
                         continue;
@@ -133,6 +190,10 @@ public sealed class DeliveryWorker
                     if (!_gate.IsOpen)
                         continue;
 
+                    lock (_activityLock)
+                        _activeId = item.Id;
+
+                    DateTimeOffset requestAtUtc = DateTimeOffset.UtcNow;
                     var watch = Stopwatch.StartNew();
 
                     try
@@ -147,13 +208,26 @@ public sealed class DeliveryWorker
                             item.Priority,
                             cancellationToken);
 
+                        TimeSpan httpElapsed = watch.Elapsed;
+                        var measurement = DeliveryActivity.Measure(
+                            item, requestAtUtc, DateTimeOffset.UtcNow, httpElapsed);
+                        lock (_activityLock)
+                        {
+                            if (_recent.Count == RecentDeliveryLimit)
+                                _recent.Dequeue();
+                            _recent.Enqueue(measurement);
+                            _savingConfirmation = true;
+                        }
+
                         await SaveDeliveryConfirmationAsync(item.Id, cancellationToken);
 
                         DebugTrace.Line(
-                            $"Delivered queue item {item.Id} in {watch.ElapsedMilliseconds} ms " +
+                            $"Delivered queue item {item.Id} in {httpElapsed.TotalMilliseconds:0} ms " +
                             $"(attempt {item.Attempts + 1}).");
 
-                        string? recovered = _outage.RecordSuccess();
+                        string? recovered;
+                        lock (_activityLock)
+                            recovered = _outage.RecordSuccess();
 
                         if (recovered is not null)
                             Report(recovered);
@@ -165,7 +239,9 @@ public sealed class DeliveryWorker
                             $"Notification delivered successfully. " +
                             $"Pending: {pending}.");
 
-                        string? normalSpeed = _throttle.RecordSent(pending, DateTime.UtcNow);
+                        string? normalSpeed;
+                        lock (_activityLock)
+                            normalSpeed = _throttle.RecordSent(pending, DateTime.UtcNow);
 
                         if (normalSpeed is not null)
                             Report(normalSpeed);
@@ -180,7 +256,7 @@ public sealed class DeliveryWorker
                     catch (Exception ex)
                     {
                         int nextAttempt = item.Attempts + 1;
-                        string reason = NtfyErrors.Describe(ex);
+                        string reason = DebugLogFile.Redact(NtfyErrors.Describe(ex), item.Topic);
 
                         DebugTrace.Detail(
                             $"Delivery attempt {nextAttempt} for queue item {item.Id} failed " +
@@ -191,9 +267,10 @@ public sealed class DeliveryWorker
                         if (NtfyErrors.IsRateLimit(ex))
                         {
                             // Not the message's fault: keep it first in line and slow down.
-                            string? slowDown = _throttle.RecordRateLimited(
-                                await _queue.GetPendingCountAsync(),
-                                DateTime.UtcNow);
+                            int pending = await _queue.GetPendingCountAsync();
+                            string? slowDown;
+                            lock (_activityLock)
+                                slowDown = _throttle.RecordRateLimited(pending, DateTime.UtcNow);
 
                             if (slowDown is not null)
                                 Report(slowDown);
@@ -206,10 +283,10 @@ public sealed class DeliveryWorker
                         if (NtfyErrors.IsOutage(ex))
                         {
                             // One line when the outage starts or changes, not one per item.
-                            string? line = _outage.RecordFailure(
-                                reason,
-                                await _queue.GetPendingCountAsync(),
-                                DateTime.UtcNow);
+                            int pending = await _queue.GetPendingCountAsync();
+                            string? line;
+                            lock (_activityLock)
+                                line = _outage.RecordFailure(reason, pending, DateTime.UtcNow);
 
                             if (line is not null)
                                 Report(line);
@@ -223,6 +300,14 @@ public sealed class DeliveryWorker
                             Report(
                                 $"Delivery rejected (attempt {nextAttempt}): {reason}. " +
                                 "Retrying later.");
+                        }
+                    }
+                    finally
+                    {
+                        lock (_activityLock)
+                        {
+                            _activeId = null;
+                            _savingConfirmation = false;
                         }
                     }
                 }

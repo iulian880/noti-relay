@@ -22,6 +22,7 @@
     <Compile Include="../../src/SendingGate.cs" Link="Linked/SendingGate.cs" />
     <Compile Include="../../src/AsyncSignal.cs" Link="Linked/AsyncSignal.cs" />
     <Compile Include="../../src/DeliveryThrottle.cs" Link="Linked/DeliveryThrottle.cs" />
+    <Compile Include="../../src/DeliveryActivity.cs" Link="Linked/DeliveryActivity.cs" />
     <Compile Include="../../src/CalendarNotifications.cs" Link="Linked/CalendarNotifications.cs" />
     <Compile Include="../../src/CalendarState.cs" Link="Linked/CalendarState.cs" />
     <Compile Include="../../src/NotificationTopics.cs" Link="Linked/NotificationTopics.cs" />

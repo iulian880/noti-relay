@@ -41,6 +41,11 @@
                                 AutomationProperties.Name="Stop or resume sending to ntfy"
                                 ToolTip="Stop sending anything to ntfy right now, including notifications already waiting."
                                 Click="SendingButton_Click"/>
+                        <Button Content="Delivery queue"
+                                MinHeight="32"
+                                Padding="12,6"
+                                Margin="0,0,10,0"
+                                Click="DeliveryQueue_Click"/>
                         <Border x:Name="StatePill"
                                 Background="#F1F5F9"
                                 CornerRadius="999"
