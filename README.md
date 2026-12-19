@@ -2,9 +2,15 @@
 
 A Windows tray app that sends Teams messages, Outlook notifications, calendar reminders and battery alerts to a phone through [ntfy](https://ntfy.sh).
 
-Built with C# and WPF on .NET 10. The app keeps a local delivery queue so a network outage can be handled without losing every notification that arrives offline.
+**Portfolio project.** You can review this example here. The [license](LICENSE) requires written permission to use the software. The setup instructions below are for authorized deployments.
 
-**Portfolio project.** The [license](LICENSE) requires written permission to use the software. The setup below is for authorized deployments.
+## What happens after an outage
+
+Imagine a battery alert waiting in the local queue and a sample Teams message arriving while the app is closed. When NotiRelay starts again, it asks whether to send the backlog or discard it and relay new messages only.
+
+<img src="docs/recovery.png" width="500" alt="The unsent notifications dialog offers to send missed messages or start from now.">
+
+This is the actual WPF dialog rendered with sample counts. The [preview tool](tools/Preview/Program.cs) loads no inbox or saved queue and sends no notifications. On Windows with .NET 10, reproduce the image with `dotnet run --project tools/Preview -c Release -- recovery.png`.
 
 ## What gets forwarded
 
