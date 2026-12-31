@@ -33,5 +33,6 @@
 
   <ItemGroup>
     <Resource Include="Assets\NotiRelay.ico" />
+    <Resource Include="Assets\NotiRelay-128.png" />
   </ItemGroup>
 </Project>

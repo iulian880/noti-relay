@@ -125,13 +125,10 @@ public sealed class DeliveryWorker
         {
             DateTime readyUtc = TransportReadyUtc;
             DateTimeOffset? readyAt = readyUtc > DateTime.UtcNow ? DeliveryActivity.AsUtc(readyUtc) : null;
-            string? reason = null;
-            if (readyAt.HasValue)
-            {
-                reason = _outage.PausedUntilUtc >= _throttle.NextSendUtc
-                    ? _outage.LastReason
-                    : "ntfy rate limit (429)";
-            }
+            // Also set while an attempt is under way in an outage: it is not over until one succeeds.
+            string? reason = readyAt.HasValue && _throttle.NextSendUtc > _outage.PausedUntilUtc
+                ? "ntfy.sh rate limit reached (429)"
+                : _outage.LastReason;
 
             return new DeliveryActivitySnapshot(
                 pending, _recent.Reverse().ToArray(), _activeId, _savingConfirmation,

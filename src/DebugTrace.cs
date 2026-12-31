@@ -1,7 +1,7 @@
 namespace NotiRelay;
 
 /// <summary>
-/// Process-wide sink for the debug log. Off (no file) unless the Debugging button is on, in
+/// Process-wide sink for the debug log. Off (no file) unless the Debug log switch is on, in
 /// which case the activity log is mirrored here and workers add error details the screen
 /// does not show. Every call is a cheap no-op while debugging is off. Safe from any thread.
 /// </summary>

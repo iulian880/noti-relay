@@ -130,8 +130,7 @@ public sealed class BatteryWatcher
         DateTimeOffset detectedAtUtc = DateTimeOffset.UtcNow;
         bool onBattery = status == BatteryStatus.Discharging;
 
-        _status($"Battery {percent}%, {(onBattery ? "on battery" : "plugged in")}. " +
-                "Alerts at 30% and 10%.");
+        _status($"Battery {percent}%, {(onBattery ? "on battery" : "plugged in")}.");
 
         BatteryAlerts alerts = _alerts;
         BatteryAlert? alert = alerts.Update(percent, onBattery);

@@ -35,6 +35,11 @@
     <Compile Include="../../src/CalendarState.cs" Link="Linked/CalendarState.cs" />
     <Compile Include="../../src/NotificationTopics.cs" Link="Linked/NotificationTopics.cs" />
     <Compile Include="../../src/BatteryAlerts.cs" Link="Linked/BatteryAlerts.cs" />
+    <Compile Include="../../src/DeliveryText.cs" Link="Linked/DeliveryText.cs" />
+    <Compile Include="../../src/RelayState.cs" Link="Linked/RelayState.cs" />
+    <!-- The colours of both themes, for the contrast check. -->
+    <None Include="../../src/Interface/Themes/Light.xaml" Link="Themes/Light.xaml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../src/Interface/Themes/Dark.xaml" Link="Themes/Dark.xaml" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

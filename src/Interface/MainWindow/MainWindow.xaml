@@ -1,0 +1,374 @@
+<Window x:Class="NotiRelay.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:NotiRelay"
+        Title="NotiRelay"
+        Icon="/NotiRelay;component/Assets/NotiRelay.ico"
+        Width="940" Height="700"
+        MinWidth="780" MinHeight="460"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WindowBrush}"
+        Foreground="{DynamicResource InkBrush}"
+        FontFamily="{StaticResource TextFont}"
+        FontSize="13"
+        TextOptions.TextFormattingMode="Ideal"
+        UseLayoutRounding="True">
+
+    <!-- The background again, so that it fades with the rest when the theme changes -->
+    <Grid Background="{DynamicResource WindowBrush}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="212"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- ==================== SIDEBAR ==================== -->
+        <Border Background="{DynamicResource SidebarBrush}">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Height="52" Margin="18,6,18,4">
+                    <Image Source="/NotiRelay;component/Assets/NotiRelay-128.png" Width="24" Height="24"
+                           RenderOptions.BitmapScalingMode="HighQuality"/>
+                    <TextBlock Text="NotiRelay" Margin="10,0,0,0" VerticalAlignment="Center"
+                               FontSize="14" FontWeight="SemiBold"/>
+                </StackPanel>
+
+                <!-- Always in view: is it working? -->
+                <StackPanel x:Name="SidebarState" DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="20,14,16,18"
+                            Background="Transparent">
+                    <Ellipse x:Name="SidebarDot" Width="8" Height="8" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="SidebarText" Margin="9,0,0,0" FontSize="12.5"
+                               Foreground="{DynamicResource MutedBrush}" AutomationProperties.LiveSetting="Polite"/>
+                </StackPanel>
+
+                <ListBox x:Name="Navigation" Style="{StaticResource PlainList}" Padding="10,2"
+                         ItemContainerStyle="{StaticResource NavItem}"
+                         AutomationProperties.Name="Sections"
+                         KeyboardNavigation.TabNavigation="Once">
+                    <ListBoxItem Tag="&#xE80F;" Background="{StaticResource BlueTile}"
+                                 AutomationProperties.Name="Overview" Content="Overview"/>
+                    <ListBoxItem Tag="&#xE8EA;" Background="{StaticResource GreenTile}"
+                                 AutomationProperties.Name="Connection" Content="Connection"/>
+                    <ListBoxItem x:Name="DeliveryItem" Tag="&#xE724;" Background="{StaticResource IndigoTile}"
+                                 AutomationProperties.Name="Delivery">
+                        <DockPanel>
+                            <TextBlock x:Name="WaitingBadge" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                       FontSize="12" Opacity="0.8"/>
+                            <TextBlock Text="Delivery"/>
+                        </DockPanel>
+                    </ListBoxItem>
+                    <ListBoxItem Tag="&#xE81C;" Background="{StaticResource OrangeTile}"
+                                 AutomationProperties.Name="Activity" Content="Activity"/>
+                    <ListBoxItem Tag="&#xE713;" Background="{StaticResource GrayTile}"
+                                 AutomationProperties.Name="Settings" Content="Settings"/>
+                </ListBox>
+            </DockPanel>
+        </Border>
+
+        <!-- ==================== CONTENT ==================== -->
+        <Grid Grid.Column="1">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="56"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <Grid MaxWidth="860">
+                <TextBlock x:Name="PageHeading" Style="{StaticResource PageTitle}" Margin="30,8,0,0"
+                           VerticalAlignment="Center" AutomationProperties.HeadingLevel="Level1"/>
+            </Grid>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+                <Button Style="{StaticResource Caption}" Content="&#xE921;" Click="Minimize_Click"
+                        AutomationProperties.Name="Minimize to the notification area"/>
+                <Button x:Name="MaximizeButton" Style="{StaticResource Caption}" Content="&#xE922;"
+                        Click="Maximize_Click" AutomationProperties.Name="Maximize"/>
+                <Button Style="{StaticResource CaptionClose}" Content="&#xE8BB;" Click="Close_Click"
+                        AutomationProperties.Name="Close to the notification area"/>
+            </StackPanel>
+
+            <!-- ==================== OVERVIEW ==================== -->
+            <ScrollViewer x:Name="OverviewPage" Grid.Row="1" Style="{StaticResource Page}">
+                <StackPanel MaxWidth="804" Margin="28,6,28,28">
+                    <Border Style="{StaticResource Group}">
+                        <StackPanel>
+                            <DockPanel Margin="20,20">
+                                <Border x:Name="StateTile" Width="48" Height="48" CornerRadius="24" Margin="0,0,16,0">
+                                    <TextBlock x:Name="StateGlyph" Style="{StaticResource Icon}" FontSize="22"
+                                               Foreground="White"/>
+                                </Border>
+                                <Button x:Name="StateButton" DockPanel.Dock="Right" Margin="16,0,0,0" MinWidth="112"
+                                        VerticalAlignment="Center" Click="StateButton_Click"/>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock x:Name="StateTitle" FontFamily="{StaticResource TitleFont}" FontSize="18"
+                                               FontWeight="SemiBold" TextWrapping="Wrap"
+                                               AutomationProperties.LiveSetting="Polite"/>
+                                    <TextBlock x:Name="StateDetail" Style="{StaticResource Secondary}" Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </DockPanel>
+
+                            <Border Style="{StaticResource Separator}" Margin="0"/>
+
+                            <Grid Margin="20,14,20,16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel>
+                                    <TextBlock Text="Waiting" Style="{StaticResource Secondary}"/>
+                                    <TextBlock x:Name="WaitingText" Text="0" Style="{StaticResource PageTitle}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="Last sent" Style="{StaticResource Secondary}"/>
+                                    <TextBlock x:Name="LastSentText" Text="—" Style="{StaticResource PageTitle}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2" Background="Transparent"
+                                            ToolTip="The usual time from noticing a notification on this PC until ntfy accepts it.">
+                                    <TextBlock Text="PC to ntfy" Style="{StaticResource Secondary}"/>
+                                    <TextBlock x:Name="TypicalText" Text="—" Style="{StaticResource PageTitle}"/>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <TextBlock Text="Sources" Style="{StaticResource GroupTitle}" AutomationProperties.HeadingLevel="Level2"/>
+                    <Border Style="{StaticResource Group}">
+                        <StackPanel>
+                            <local:SourceRow x:Name="TeamsRow" Category="Teams" Title="Teams"
+                                             Description="Messages your Power Automate flow saves to a synced OneDrive folder. Files older than 48 hours are deleted from it.">
+                                <DockPanel Margin="0,8,0,4" LastChildFill="False">
+                                    <Button x:Name="ChooseFolderButton" Style="{StaticResource Small}" Content="Choose folder…"
+                                            Click="ChooseFolder_Click"/>
+                                    <TextBlock x:Name="FolderText" Style="{StaticResource Secondary}" Margin="10,0,0,0"
+                                               VerticalAlignment="Center" TextWrapping="NoWrap"
+                                               TextTrimming="CharacterEllipsis"/>
+                                </DockPanel>
+                            </local:SourceRow>
+                            <Border Style="{StaticResource Separator}" Margin="60,0,0,0"/>
+                            <local:SourceRow x:Name="OutlookRow" Category="Outlook" Title="Outlook"
+                                             Description="Outlook's desktop notifications. By turning this on you confirm that their text may be sent to your ntfy topic."/>
+                            <Border Style="{StaticResource Separator}" Margin="60,0,0,0"/>
+                            <local:SourceRow x:Name="CalendarRow" Category="Calendar" Title="Calendar"
+                                             Description="Meeting changes, the day's agenda at 08:45 and a reminder 10 minutes before each meeting. Works while classic Outlook is open."/>
+                            <Border Style="{StaticResource Separator}" Margin="60,0,0,0"/>
+                            <local:SourceRow x:Name="BatteryRow" Category="Battery" Title="Battery"
+                                             Description="An alert at 30% and another at 10%, unless the laptop is charging."/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- ==================== CONNECTION ==================== -->
+            <ScrollViewer x:Name="ConnectionPage" Grid.Row="1" Style="{StaticResource Page}" Visibility="Collapsed">
+                <StackPanel MaxWidth="804" Margin="28,6,28,28">
+                    <Border Style="{StaticResource Group}">
+                        <StackPanel Margin="16,14,16,16">
+                            <TextBlock Text="ntfy topic" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Style="{StaticResource Secondary}" Margin="0,2,0,12"
+                                       Text="NotiRelay sends to this topic and your phone listens to it. Anyone who knows the name can read your notifications, so make it long and random."/>
+                            <DockPanel>
+                                <Button x:Name="SaveTopicButton" DockPanel.Dock="Right" Style="{StaticResource Primary}"
+                                        Content="Save" MinWidth="76" MinHeight="34" Margin="8,0,0,0" Click="SaveTopic_Click"/>
+                                <Grid>
+                                    <PasswordBox x:Name="TopicBox" Padding="8,0,40,0" AutomationProperties.Name="ntfy topic"
+                                                 PasswordChanged="Topic_Changed" PreviewKeyDown="Topic_PreviewKeyDown"/>
+                                    <TextBox x:Name="TopicPlainBox" Padding="8,0,40,0" Visibility="Collapsed"
+                                             AutomationProperties.Name="ntfy topic"
+                                             TextChanged="Topic_Changed" PreviewKeyDown="Topic_PreviewKeyDown"/>
+                                    <TextBlock x:Name="TopicHint" Text="A topic name or an https://ntfy.sh/… link"
+                                               Margin="10,0,44,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                                               TextTrimming="CharacterEllipsis"
+                                               Foreground="{DynamicResource PlaceholderBrush}"/>
+                                    <Button x:Name="RevealTopicButton" HorizontalAlignment="Right" Margin="0,0,4,0"
+                                            VerticalAlignment="Center" MinHeight="26" Padding="8,0" Background="Transparent"
+                                            FontFamily="{StaticResource IconFont}" FontSize="14" Content="&#xE7B3;"
+                                            ToolTip="Show what you typed" AutomationProperties.Name="Show or hide the topic"
+                                            Click="RevealTopic_Click"/>
+                                </Grid>
+                            </DockPanel>
+                            <TextBlock x:Name="TopicStatus" Margin="0,10,0,0" FontSize="12.5" TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Group}" Margin="0,12,0,0">
+                        <DockPanel Margin="16,13">
+                            <Button x:Name="TestButton" DockPanel.Dock="Right" Content="Send test" MinWidth="96"
+                                    Margin="16,0,0,0" VerticalAlignment="Center" Click="Test_Click"/>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="Check that it arrives" Style="{StaticResource RowTitle}"/>
+                                <TextBlock x:Name="TestStatus" Style="{StaticResource Secondary}"
+                                           Text="Sends one test notification to every topic in use."
+                                           AutomationProperties.LiveSetting="Polite"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <TextBlock Text="On your phone" Style="{StaticResource GroupTitle}" AutomationProperties.HeadingLevel="Level2"/>
+                    <Border Style="{StaticResource Group}">
+                        <StackPanel>
+                            <StackPanel Margin="16,12">
+                                <DockPanel>
+                                    <TextBlock Text="1" Width="24" Style="{StaticResource RowTitle}"
+                                               Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBlock Text="Install the ntfy app" Style="{StaticResource RowTitle}"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Secondary}" Margin="24,1,0,0"
+                                           Text="It is free, on Google Play and the App Store."/>
+                            </StackPanel>
+                            <Border Style="{StaticResource Separator}" Margin="40,0,0,0"/>
+                            <StackPanel Margin="16,12">
+                                <DockPanel>
+                                    <TextBlock Text="2" Width="24" Style="{StaticResource RowTitle}"
+                                               Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBlock Text="Subscribe to the same topic" Style="{StaticResource RowTitle}"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Secondary}" Margin="24,1,0,0"
+                                           Text="Exactly as it is written here; capital letters matter."/>
+                            </StackPanel>
+                            <Border Style="{StaticResource Separator}" Margin="40,0,0,0"/>
+                            <StackPanel Margin="16,12">
+                                <DockPanel>
+                                    <TextBlock Text="3" Width="24" Style="{StaticResource RowTitle}"
+                                               Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBlock Text="On Android, turn on Instant delivery" Style="{StaticResource RowTitle}"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Secondary}" Margin="24,1,0,0"
+                                           Text="It is in the topic's settings in the ntfy app. Without it, Android can hold notifications back for minutes."/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Group}" Margin="0,24,0,0">
+                        <Expander x:Name="SeparateTopics" Style="{StaticResource Disclosure}" Header="Separate topics">
+                            <Expander.Tag>
+                                <StackPanel Margin="16,13,0,13">
+                                    <TextBlock Text="Separate topics" Style="{StaticResource RowTitle}"/>
+                                    <TextBlock Text="Optional. Send one kind of notification to a topic of its own, for a different sound or priority on the phone."
+                                               Style="{StaticResource Secondary}"/>
+                                </StackPanel>
+                            </Expander.Tag>
+                            <StackPanel>
+                                <Border Style="{StaticResource Separator}" Margin="0"/>
+                                <StackPanel Margin="16,14,16,16">
+                                    <StackPanel x:Name="TopicRows"/>
+                                    <Button Content="Save topics" HorizontalAlignment="Left" Margin="0,4,0,0"
+                                            Click="SaveCategoryTopics_Click"/>
+                                    <TextBlock x:Name="CategoryTopicsStatus" Margin="0,10,0,0" FontSize="12.5"
+                                               TextWrapping="Wrap" Visibility="Collapsed"
+                                               AutomationProperties.LiveSetting="Polite"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Expander>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- ==================== DELIVERY ==================== -->
+            <local:DeliveryPage x:Name="DeliveryPage" Grid.Row="1" MaxWidth="804" Margin="28,6,28,28"
+                                Visibility="Collapsed"/>
+
+            <!-- ==================== ACTIVITY ==================== -->
+            <DockPanel x:Name="ActivityPage" Grid.Row="1" MaxWidth="804" Margin="28,6,28,28" Visibility="Collapsed">
+                <Border DockPanel.Dock="Top" Style="{StaticResource Group}">
+                    <DockPanel Margin="16,13">
+                        <local:Switch x:Name="DebugSwitch" DockPanel.Dock="Right" Margin="14,0,0,0" VerticalAlignment="Center"
+                                      AutomationProperties.Name="Debug log"/>
+                        <Button x:Name="ShowDebugFileButton" DockPanel.Dock="Right" Style="{StaticResource Small}"
+                                Content="Show file" Margin="14,0,0,0" VerticalAlignment="Center" Visibility="Collapsed"
+                                Click="ShowDebugFile_Click"/>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="Debug log" Style="{StaticResource RowTitle}"/>
+                            <TextBlock x:Name="DebugDescription" Style="{StaticResource Secondary}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <DockPanel DockPanel.Dock="Top" Margin="2,20,0,8">
+                    <Button DockPanel.Dock="Right" Style="{StaticResource Small}" Content="Clear" Margin="8,0,0,0"
+                            Click="ClearLog_Click"/>
+                    <Button x:Name="CopyLogButton" DockPanel.Dock="Right" Style="{StaticResource Small}" Content="Copy" MinWidth="64"
+                            Click="CopyLog_Click"/>
+                    <TextBlock Text="Since NotiRelay started" Style="{StaticResource GroupTitle}" Margin="0"
+                               VerticalAlignment="Center" AutomationProperties.HeadingLevel="Level2"/>
+                </DockPanel>
+
+                <Border Style="{StaticResource Group}" Padding="1">
+                    <ListBox x:Name="ActivityList" Style="{StaticResource PlainList}" Padding="7"
+                             AutomationProperties.Name="Activity log"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource ListRow}">
+                                <Setter Property="Padding" Value="8,4"/>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate DataType="{x:Type local:LogEntry}">
+                                <DockPanel>
+                                    <TextBlock Text="{Binding Time}" Width="66" FontSize="12.5" LineHeight="18"
+                                               Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBlock Text="{Binding Message}" TextWrapping="Wrap" FontSize="12.5" LineHeight="18"/>
+                                </DockPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Border>
+            </DockPanel>
+
+            <!-- ==================== SETTINGS ==================== -->
+            <ScrollViewer x:Name="SettingsPage" Grid.Row="1" Style="{StaticResource Page}" Visibility="Collapsed">
+                <StackPanel MaxWidth="804" Margin="28,6,28,28">
+                    <Border Style="{StaticResource Group}">
+                        <DockPanel Margin="16,14,8,14">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="16,0,0,0"
+                                        AutomationProperties.Name="Appearance">
+                                <RadioButton x:Name="AutoTheme" Style="{StaticResource ThemeOption}" AutomationProperties.Name="Auto">
+                                    <Grid>
+                                        <Control Style="{StaticResource LightWindow}"/>
+                                        <Control Style="{StaticResource DarkWindow}">
+                                            <Control.Clip>
+                                                <RectangleGeometry Rect="52,0,52,66"/>
+                                            </Control.Clip>
+                                        </Control>
+                                    </Grid>
+                                </RadioButton>
+                                <RadioButton x:Name="LightTheme" Style="{StaticResource ThemeOption}" AutomationProperties.Name="Light">
+                                    <Control Style="{StaticResource LightWindow}"/>
+                                </RadioButton>
+                                <RadioButton x:Name="DarkTheme" Style="{StaticResource ThemeOption}" AutomationProperties.Name="Dark">
+                                    <Control Style="{StaticResource DarkWindow}"/>
+                                </RadioButton>
+                            </StackPanel>
+                            <StackPanel>
+                                <TextBlock Text="Appearance" Style="{StaticResource RowTitle}"/>
+                                <TextBlock Text="Auto follows Windows." Style="{StaticResource Secondary}"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Group}" Margin="0,12,0,0">
+                        <StackPanel>
+                            <DockPanel Margin="16,13">
+                                <local:Switch x:Name="StartupSwitch" DockPanel.Dock="Right" Margin="18,0,0,0"
+                                              VerticalAlignment="Center" AutomationProperties.Name="Start with Windows"/>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="Start with Windows" Style="{StaticResource RowTitle}"/>
+                                    <TextBlock x:Name="StartupStatus" Style="{StaticResource Secondary}"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <Border Style="{StaticResource Separator}"/>
+                            <DockPanel Margin="16,13">
+                                <Button DockPanel.Dock="Right" Content="Quit NotiRelay" Margin="18,0,0,0"
+                                        VerticalAlignment="Center" Click="Quit_Click"/>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="Closing the window keeps it running" Style="{StaticResource RowTitle}"/>
+                                    <TextBlock Style="{StaticResource Secondary}"
+                                               Text="NotiRelay stays in the notification area and keeps relaying until you quit."/>
+                                </StackPanel>
+                            </DockPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <TextBlock x:Name="VersionText" Style="{StaticResource Secondary}" Margin="2,16,0,0"/>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</Window>

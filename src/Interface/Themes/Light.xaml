@@ -1,0 +1,42 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Surfaces -->
+    <SolidColorBrush x:Key="WindowBrush" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="SidebarBrush" Color="#EBEBEF"/>
+    <SolidColorBrush x:Key="CardBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="HairlineBrush" Color="#E3E3E8"/>
+
+    <!-- Text: every pair is checked at 4.5:1 in ThemeTests -->
+    <SolidColorBrush x:Key="InkBrush" Color="#1D1D1F"/>
+    <SolidColorBrush x:Key="MutedBrush" Color="#636368"/>
+    <SolidColorBrush x:Key="PlaceholderBrush" Color="#6A6A6F"/>
+    <SolidColorBrush x:Key="SuccessBrush" Color="#1B7A32"/>
+    <SolidColorBrush x:Key="WarningBrush" Color="#8F4700"/>
+    <SolidColorBrush x:Key="DangerBrush" Color="#C4000E"/>
+    <SolidColorBrush x:Key="AccentTextBrush" Color="#0066CC"/>
+
+    <!-- Controls -->
+    <SolidColorBrush x:Key="AccentBrush" Color="#0071E3"/>
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#0066CF"/>
+    <SolidColorBrush x:Key="OnAccentBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="ControlBrush" Color="#E9E9ED"/>
+    <SolidColorBrush x:Key="ControlHoverBrush" Color="#DFDFE4"/>
+    <SolidColorBrush x:Key="DangerFillBrush" Color="#FDE9E8"/>
+    <SolidColorBrush x:Key="DangerFillHoverBrush" Color="#FBDCDA"/>
+    <SolidColorBrush x:Key="FieldBrush" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="FieldBorderBrush" Color="#CFCFD4"/>
+    <SolidColorBrush x:Key="NavHoverBrush" Color="#DFDFE5"/>
+    <SolidColorBrush x:Key="SegmentBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="SwitchOffBrush" Color="#C7C7CC"/>
+    <SolidColorBrush x:Key="SwitchOnBrush" Color="#34C759"/>
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#59000000"/>
+    <SolidColorBrush x:Key="RowHoverBrush" Color="#F2F2F5"/>
+
+    <!-- Content fades out under the page title instead of meeting a line -->
+    <LinearGradientBrush x:Key="ScrollEdgeBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Offset="0" Color="#F5F5F7"/>
+        <GradientStop Offset="1" Color="#00F5F5F7"/>
+    </LinearGradientBrush>
+
+</ResourceDictionary>

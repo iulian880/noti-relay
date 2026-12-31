@@ -44,8 +44,22 @@ public partial class App : System.Windows.Application
             return;
         }
 
-        StartupUri = new Uri("MainWindow.xaml", UriKind.Relative);
         base.OnStartup(e);
+
+        // The theme first, so the window is never drawn in the wrong colours.
+        AppSettings settings = AppSettings.Load();
+        Appearance.Choose(settings.Theme);
+
+        // Closing the window keeps the app in the tray; only Quit ends it.
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        var window = new MainWindow(settings);
+        MainWindow = window;
+
+        // Started with Windows: straight to the tray, without drawing a window nobody sees.
+        if (!e.Args.Contains(StartupManager.AutostartArgument))
+            window.Show();
+
+        window.Start();
     }
 
     protected override void OnExit(ExitEventArgs e)
