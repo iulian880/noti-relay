@@ -15,7 +15,7 @@
 
     <Border Style="{StaticResource Card}" Margin="16" Padding="24">
         <StackPanel>
-            <!-- Warning band: nothing is sent until this is answered -->
+            <!-- Warning band: the old notifications wait until this is answered -->
             <Border Background="#FEF3C7"
                     BorderBrush="#F59E0B"
                     BorderThickness="4,0,0,0"

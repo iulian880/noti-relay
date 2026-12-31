@@ -8,7 +8,7 @@ public class DeliveryOutageTests
     private const string Reason = "could not reach ntfy.sh: No such host is known. (ntfy.sh:443)";
 
     [Fact]
-    public void FirstFailure_LogsTheReason_AndPausesFiveSeconds()
+    public void FirstFailure_LogsTheReason_AndPausesTwoSeconds()
     {
         var outage = new DeliveryOutage();
 
@@ -17,22 +17,22 @@ public class DeliveryOutageTests
         Assert.Equal(
             "Delivery paused: " + Reason + ". 9 notifications waiting; retrying automatically.",
             line);
-        Assert.Equal(T.AddSeconds(5), outage.PausedUntilUtc);
+        Assert.Equal(T.AddSeconds(2), outage.PausedUntilUtc);
     }
 
     [Fact]
-    public void RepeatedSameFailure_IsSilent_AndBacksOffUpToFiveMinutes()
+    public void RepeatedSameFailure_IsSilent_AndBacksOffUpToThirtySeconds()
     {
         var outage = new DeliveryOutage();
         outage.RecordFailure(Reason, 9, T);
 
         Assert.Null(outage.RecordFailure(Reason, 9, T));
-        Assert.Equal(T.AddSeconds(10), outage.PausedUntilUtc);
+        Assert.Equal(T.AddSeconds(4), outage.PausedUntilUtc);
 
         for (int i = 0; i < 20; i++)
             Assert.Null(outage.RecordFailure(Reason, 9, T));
 
-        Assert.Equal(T.AddMinutes(5), outage.PausedUntilUtc);
+        Assert.Equal(T.AddSeconds(30), outage.PausedUntilUtc);
     }
 
     [Fact]
@@ -56,12 +56,29 @@ public class DeliveryOutageTests
         Assert.Equal("ntfy.sh reachable again; delivering waiting notifications.", outage.RecordSuccess());
         Assert.Equal(DateTime.MinValue, outage.PausedUntilUtc);
         Assert.NotNull(outage.RecordFailure(Reason, 9, T));
-        Assert.Equal(T.AddSeconds(5), outage.PausedUntilUtc);
+        Assert.Equal(T.AddSeconds(2), outage.PausedUntilUtc);
     }
 
     [Fact]
     public void SuccessWithoutOutage_IsSilent()
     {
         Assert.Null(new DeliveryOutage().RecordSuccess());
+    }
+
+    [Fact]
+    public void RetryEarlier_EndsThePause_AndStartsWithShortPausesAgain()
+    {
+        var outage = new DeliveryOutage();
+        Assert.False(outage.TryRetryEarlier(T));
+
+        for (int i = 0; i < 10; i++)
+            outage.RecordFailure(Reason, 9, T);
+
+        Assert.True(outage.TryRetryEarlier(T));
+        Assert.Equal(T, outage.PausedUntilUtc);
+
+        // Still the same outage: nothing new to log.
+        Assert.Null(outage.RecordFailure(Reason, 9, T));
+        Assert.Equal(T.AddSeconds(2), outage.PausedUntilUtc);
     }
 }

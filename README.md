@@ -6,7 +6,7 @@ A Windows tray app that sends Teams messages, Outlook notifications, calendar re
 
 ## What happens after an outage
 
-Imagine a battery alert waiting in the local queue and a sample Teams message arriving while the app is closed. When NotiRelay starts again, it asks whether to send the backlog or discard it and relay new messages only.
+Imagine a battery alert waiting in the local queue and a sample Teams message arriving while the app is closed. When NotiRelay starts again, it asks whether to send the backlog or discard it and relay new messages only. New messages are sent while the question is open.
 
 <img src="docs/recovery.png" width="500" alt="The unsent notifications dialog offers to send missed messages or start from now.">
 
@@ -55,7 +55,14 @@ Review [the installer](install-current-user.ps1) before running `.\install-curre
 
 ## Delivery and diagnostics
 
-The [delivery queue](src/DeliveryQueue.cs) holds up to 500 pending items. The [worker](src/DeliveryWorker.cs) backs off during outages and slows delivery after HTTP 429 responses. On startup, the app asks whether to send or discard missed messages.
+The [delivery queue](src/DeliveryQueue.cs) holds up to 500 pending items. The [worker](src/DeliveryWorker.cs) sends each notification as soon as it arrives:
+
+- **No connection:** it tries again after 2 seconds, then at most every 30 seconds, and right away when Windows reports a network change or wakes from sleep.
+- **Many waiting:** when 10 or more are due, notifications for the same topic are [joined](src/DeliveryBatch.cs) into one message with the time and sender of each.
+- **ntfy.sh limit (HTTP 429):** it waits as long as the server asks. The free service accepts 250 messages a day from one IP address.
+- **After sleep:** Teams messages from the last 30 minutes are sent; the app asks about older ones.
+
+If notifications still arrive late, open **Delivery queue** to see how long each one spent before reaching the PC, on the PC and on the way to ntfy.sh. On Android, turn on **Instant delivery** for the topic in the ntfy app; without it, Android may hold notifications back.
 
 If a test fails, turn on **Debugging** in the activity log and check the proxy, DNS, TCP and HTTPS results. Use **Show file** to inspect the log, review it for sensitive information before sharing, then turn debugging off.
 

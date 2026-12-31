@@ -1,46 +1,29 @@
 namespace NotiRelay;
 
-/// <summary>Why sending to ntfy is held. Several reasons can hold it at once.</summary>
-[Flags]
-public enum SendingHold
-{
-    None = 0,
-
-    /// <summary>The launch question about old notifications has not been answered yet.</summary>
-    LaunchQuestion = 1,
-
-    /// <summary>The user pressed Stop sending.</summary>
-    StoppedByUser = 2
-}
-
 /// <summary>
-/// Decides whether the delivery worker may take the next queued notification: only when no
-/// reason holds it. Holding stops sending before the next item (a request already in flight
-/// finishes). Thread-safe; platform-neutral so it is unit-tested on any OS.
+/// Closed while the user has pressed Stop sending. Closing it stops sending before the next
+/// notification (a request already in flight finishes). Thread-safe; platform-neutral so it is
+/// unit-tested on any OS.
 /// </summary>
 public sealed class SendingGate
 {
     private readonly AsyncSignal _opened = new();
-    private int _holds;
+    private volatile bool _closed;
 
-    public bool IsOpen => Volatile.Read(ref _holds) == 0;
+    public bool IsOpen => !_closed;
 
-    public bool IsHeld(SendingHold reason) => (Volatile.Read(ref _holds) & (int)reason) != 0;
+    public void Close() => _closed = true;
 
-    public void Hold(SendingHold reason) => Interlocked.Or(ref _holds, (int)reason);
-
-    public void Release(SendingHold reason)
+    public void Open()
     {
-        int mask = ~(int)reason;
-        int previous = Interlocked.And(ref _holds, mask);
-        if (previous != 0 && (previous & mask) == 0)
-            _opened.Set();
+        _closed = false;
+        _opened.Set();
     }
 
     internal async Task WaitUntilOpenAsync(CancellationToken cancellationToken)
     {
         while (!IsOpen)
-            await _opened.WaitAsync(Timeout.InfiniteTimeSpan, cancellationToken);
+            await _opened.WaitAsync(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
     }
 }
 

@@ -3,10 +3,15 @@ using System.Net.Http;
 
 namespace NotiRelay;
 
+/// <summary>
+/// Sends queued notifications to ntfy.sh, one at a time and each as soon as it is queued. When
+/// many wait, or ntfy asks to slow down, it joins them (see DeliveryBatch).
+/// </summary>
 public sealed class DeliveryWorker
 {
     private static readonly TimeSpan BackoffRecheckInterval = TimeSpan.FromSeconds(15);
     private const int RecentDeliveryLimit = 30;
+    private const int OutageProbeItems = 5;
 
     private readonly DeliveryQueue _queue;
     private readonly HttpClient _httpClient;
@@ -17,12 +22,19 @@ public sealed class DeliveryWorker
     private readonly object _lifecycleLock = new();
 
     private readonly object _activityLock = new();
-    private readonly DeliveryOutage _outage = new();
+    private readonly DeliveryOutage _outage;
     private readonly DeliveryThrottle _throttle = new();
     private readonly AsyncSignal _retryRequested = new();
     private readonly Queue<DeliveryMeasurement> _recent = new();
     private string? _activeId;
     private bool _savingConfirmation;
+
+    // Used only by the worker loop. Items whose last attempt looked like an outage: during the
+    // outage another item is tried first, so one bad item cannot block the rest.
+    private readonly HashSet<string> _failedInOutage = new(StringComparer.Ordinal);
+
+    // After ntfy refuses a joined message, its items are sent one by one to find the bad one.
+    private int _sendSingly;
 
     private Task? _workerTask;
     private bool _started;
@@ -36,11 +48,22 @@ public sealed class DeliveryWorker
         HttpClient httpClient,
         Action<string> log,
         SendingGate gate)
+        : this(queue, httpClient, log, gate, new DeliveryOutage())
+    {
+    }
+
+    internal DeliveryWorker(
+        DeliveryQueue queue,
+        HttpClient httpClient,
+        Action<string> log,
+        SendingGate gate,
+        DeliveryOutage outage)
     {
         _queue = queue;
         _httpClient = httpClient;
         _log = log;
         _gate = gate;
+        _outage = outage;
     }
 
     public void Start()
@@ -112,7 +135,8 @@ public sealed class DeliveryWorker
 
             return new DeliveryActivitySnapshot(
                 pending, _recent.Reverse().ToArray(), _activeId, _savingConfirmation,
-                !_gate.IsOpen, readyAt, reason);
+                !_gate.IsOpen, readyAt, reason,
+                CanRetryTransport: _outage.IsActive && _throttle.NextSendUtc <= DateTime.UtcNow);
         }
     }
 
@@ -127,226 +151,283 @@ public sealed class DeliveryWorker
                 return false;
         }
 
-        if (!await _queue.ScheduleRetryEarlierAsync(id, cancellationToken))
-            return false;
+        bool scheduled = await _queue.ScheduleRetryEarlierAsync(id, cancellationToken);
+        return TryEndOutagePause() || scheduled;
+    }
 
-        bool retryOutage;
+    /// <summary>
+    /// The network changed or the PC woke up: if ntfy.sh was unreachable, try again now instead
+    /// of at the end of the pause.
+    /// </summary>
+    public void ConnectionMayBeBack() => TryEndOutagePause();
+
+    private bool TryEndOutagePause()
+    {
         lock (_activityLock)
         {
-            DateTime now = DateTime.UtcNow;
-            retryOutage = _gate.IsOpen && _throttle.NextSendUtc <= now && _outage.TryRetryEarlier(now);
+            if (!_outage.TryRetryEarlier(DateTime.UtcNow))
+                return false;
         }
 
-        if (retryOutage)
-            _retryRequested.Set();
-
+        _retryRequested.Set();
         return true;
     }
 
-    private async Task ProcessQueueAsync(
-        CancellationToken cancellationToken)
+    private async Task ProcessQueueAsync(CancellationToken cancellationToken)
     {
-        try
+        while (!cancellationToken.IsCancellationRequested)
         {
-            while (!cancellationToken.IsCancellationRequested)
+            try
             {
+                await ProcessNextAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                DebugTrace.Detail("Delivery worker error", ex);
+                Report($"Delivery worker error: {ex.GetType().Name}");
+
                 try
                 {
-                    TimeSpan remaining;
-                    lock (_activityLock)
-                        remaining = TransportReadyUtc - DateTime.UtcNow;
-
-                    if (remaining > TimeSpan.Zero)
-                    {
-                        // Recheck long pauses periodically in case the clock changes or the PC sleeps.
-                        await _retryRequested.WaitAsync(
-                            remaining < BackoffRecheckInterval ? remaining : BackoffRecheckInterval,
-                            cancellationToken);
-                        continue;
-                    }
-
-                    if (!_gate.IsOpen)
-                    {
-                        await _gate.WaitUntilOpenAsync(cancellationToken);
-                        continue;
-                    }
-
-                    var (item, nextRetryUtc) = await _queue.GetNextAttemptAsync(cancellationToken);
-
-                    if (item is null)
-                    {
-                        TimeSpan wait = Timeout.InfiniteTimeSpan;
-                        if (nextRetryUtc is { } retryUtc)
-                        {
-                            double milliseconds = (retryUtc - DateTime.UtcNow).TotalMilliseconds;
-                            wait = TimeSpan.FromMilliseconds(
-                                Math.Clamp(milliseconds, 1, BackoffRecheckInterval.TotalMilliseconds));
-                        }
-
-                        await _queue.WaitForEnqueueAsync(wait, cancellationToken);
-                        continue;
-                    }
-
-                    if (!_gate.IsOpen)
-                        continue;
-
-                    lock (_activityLock)
-                        _activeId = item.Id;
-
-                    DateTimeOffset requestAtUtc = DateTimeOffset.UtcNow;
-                    var watch = Stopwatch.StartNew();
-
-                    try
-                    {
-                        var client = new NtfyClient(
-                            item.Topic,
-                            _httpClient);
-
-                        await client.SendMessageAsync(
-                            item.Message,
-                            item.Title,
-                            item.Priority,
-                            cancellationToken);
-
-                        TimeSpan httpElapsed = watch.Elapsed;
-                        var measurement = DeliveryActivity.Measure(
-                            item, requestAtUtc, DateTimeOffset.UtcNow, httpElapsed);
-                        lock (_activityLock)
-                        {
-                            if (_recent.Count == RecentDeliveryLimit)
-                                _recent.Dequeue();
-                            _recent.Enqueue(measurement);
-                            _savingConfirmation = true;
-                        }
-
-                        await SaveDeliveryConfirmationAsync(item.Id, cancellationToken);
-
-                        DebugTrace.Line(
-                            $"Delivered queue item {item.Id} in {httpElapsed.TotalMilliseconds:0} ms " +
-                            $"(attempt {item.Attempts + 1}).");
-
-                        string? recovered;
-                        lock (_activityLock)
-                            recovered = _outage.RecordSuccess();
-
-                        if (recovered is not null)
-                            Report(recovered);
-
-                        int pending =
-                            await _queue.GetPendingCountAsync();
-
-                        Report(
-                            $"Notification delivered successfully. " +
-                            $"Pending: {pending}.");
-
-                        string? normalSpeed;
-                        lock (_activityLock)
-                            normalSpeed = _throttle.RecordSent(pending, DateTime.UtcNow);
-
-                        if (normalSpeed is not null)
-                            Report(normalSpeed);
-                    }
-                    catch (OperationCanceledException)
-                        when (cancellationToken.IsCancellationRequested)
-                    {
-                        // Keep the item in the persistent queue.
-                        // It can be retried after the next application start.
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        int nextAttempt = item.Attempts + 1;
-                        string reason = DebugLogFile.Redact(NtfyErrors.Describe(ex), item.Topic);
-
-                        DebugTrace.Detail(
-                            $"Delivery attempt {nextAttempt} for queue item {item.Id} failed " +
-                            $"after {watch.ElapsedMilliseconds} ms " +
-                            $"(affects the whole queue: {NtfyErrors.IsOutage(ex)})",
-                            ex);
-
-                        if (NtfyErrors.IsRateLimit(ex))
-                        {
-                            // Not the message's fault: keep it first in line and slow down.
-                            int pending = await _queue.GetPendingCountAsync();
-                            string? slowDown;
-                            lock (_activityLock)
-                                slowDown = _throttle.RecordRateLimited(pending, DateTime.UtcNow);
-
-                            if (slowDown is not null)
-                                Report(slowDown);
-
-                            continue;
-                        }
-
-                        await _queue.MarkFailedAsync(item.Id, reason);
-
-                        if (NtfyErrors.IsOutage(ex))
-                        {
-                            // One line when the outage starts or changes, not one per item.
-                            int pending = await _queue.GetPendingCountAsync();
-                            string? line;
-                            lock (_activityLock)
-                                line = _outage.RecordFailure(reason, pending, DateTime.UtcNow);
-
-                            if (line is not null)
-                                Report(line);
-
-                            DebugTrace.Line(
-                                "Delivery paused until " +
-                                $"{_outage.PausedUntilUtc.ToLocalTime():HH:mm:ss}.");
-                        }
-                        else
-                        {
-                            Report(
-                                $"Delivery rejected (attempt {nextAttempt}): {reason}. " +
-                                "Retrying later.");
-                        }
-                    }
-                    finally
-                    {
-                        lock (_activityLock)
-                        {
-                            _activeId = null;
-                            _savingConfirmation = false;
-                        }
-                    }
+                    await Task.Delay(5000, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
-                    when (cancellationToken.IsCancellationRequested)
                 {
                     break;
                 }
-                catch (Exception ex)
-                {
-                    DebugTrace.Detail("Delivery worker error", ex);
-
-                    Report(
-                        $"Delivery worker error: {ex.GetType().Name}");
-
-                    await Task.Delay(
-                        5000,
-                        cancellationToken);
-                }
             }
         }
-        catch (OperationCanceledException)
-            when (cancellationToken.IsCancellationRequested)
+
+        Report("Delivery worker stopped.");
+    }
+
+    // One step: wait for what holds sending, or send what is next.
+    private async Task ProcessNextAsync(CancellationToken cancellationToken)
+    {
+        TimeSpan remaining;
+        lock (_activityLock)
+            remaining = TransportReadyUtc - DateTime.UtcNow;
+
+        if (remaining > TimeSpan.Zero)
         {
-            // Normal shutdown.
+            // Recheck long pauses periodically in case the clock changes or the PC sleeps.
+            await _retryRequested.WaitAsync(Shorter(remaining, BackoffRecheckInterval), cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (!_gate.IsOpen)
+        {
+            await _gate.WaitUntilOpenAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var (due, nextRetryUtc) = await _queue.GetDueAsync(cancellationToken).ConfigureAwait(false);
+
+        if (due.Count == 0)
+        {
+            string? normalSpeed;
+            lock (_activityLock)
+                normalSpeed = _throttle.RecordIdle();
+
+            if (normalSpeed is not null)
+                Report(normalSpeed);
+
+            TimeSpan wait = nextRetryUtc is { } retryUtc
+                ? Shorter(retryUtc - DateTime.UtcNow, BackoffRecheckInterval)
+                : Timeout.InfiniteTimeSpan;
+
+            await _queue.WaitForChangeAsync(wait, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        IReadOnlyList<QueuedNotification> batch = ChooseBatch(due);
+
+        if (!_gate.IsOpen)
+            return;
+
+        await SendAsync(batch, cancellationToken).ConfigureAwait(false);
+    }
+
+    private IReadOnlyList<QueuedNotification> ChooseBatch(IReadOnlyList<QueuedNotification> due)
+    {
+        QueuedNotification oldest = due[0];
+
+        if (_outage.IsActive)
+        {
+            // Try with a single item, preferably one of the oldest that has not failed yet.
+            return [due.Take(OutageProbeItems).FirstOrDefault(item => !_failedInOutage.Contains(item.Id)) ?? oldest];
+        }
+
+        // An item that failed in an outage goes alone: if it fails again, only it is at fault.
+        if (_failedInOutage.Contains(oldest.Id))
+            return [oldest];
+
+        if (_sendSingly > 0)
+        {
+            _sendSingly--;
+            return [oldest];
+        }
+
+        return DeliveryBatch.Next(
+            due.Where(item => !_failedInOutage.Contains(item.Id)).ToList(), join: _throttle.IsActive);
+    }
+
+    private async Task SendAsync(IReadOnlyList<QueuedNotification> batch, CancellationToken cancellationToken)
+    {
+        lock (_activityLock)
+            _activeId = batch[0].Id;
+
+        DateTimeOffset requestAtUtc = DateTimeOffset.UtcNow;
+        var watch = Stopwatch.StartNew();
+
+        try
+        {
+            var (title, body, priority) = DeliveryBatch.Compose(batch);
+
+            await new NtfyClient(batch[0].Topic, _httpClient)
+                .SendMessageAsync(body, title, priority, cancellationToken).ConfigureAwait(false);
+
+            await CompleteAsync(batch, requestAtUtc, watch.Elapsed, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Everything stays in the saved queue and is offered on the next start.
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await HandleFailureAsync(batch, ex, watch.ElapsedMilliseconds).ConfigureAwait(false);
         }
         finally
         {
-            Report("Delivery worker stopped.");
+            lock (_activityLock)
+            {
+                _activeId = null;
+                _savingConfirmation = false;
+            }
         }
     }
 
-    private async Task SaveDeliveryConfirmationAsync(string id, CancellationToken cancellationToken)
+    private async Task CompleteAsync(
+        IReadOnlyList<QueuedNotification> batch,
+        DateTimeOffset requestAtUtc,
+        TimeSpan httpElapsed,
+        CancellationToken cancellationToken)
     {
+        DateTimeOffset acceptedAtUtc = DateTimeOffset.UtcNow;
+
+        lock (_activityLock)
+        {
+            foreach (QueuedNotification item in batch)
+            {
+                if (_recent.Count == RecentDeliveryLimit)
+                    _recent.Dequeue();
+                _recent.Enqueue(DeliveryActivity.Measure(item, requestAtUtc, acceptedAtUtc, httpElapsed));
+            }
+
+            _savingConfirmation = true;
+        }
+
+        await SaveDeliveryConfirmationAsync(batch, cancellationToken).ConfigureAwait(false);
+
+        foreach (QueuedNotification item in batch)
+            _failedInOutage.Remove(item.Id);
+
+        DebugTrace.Line(
+            $"Delivered {batch.Count} queue item(s) from {batch[0].Id} in {httpElapsed.TotalMilliseconds:0} ms " +
+            $"(attempt {batch[0].Attempts + 1}).");
+
+        string? recovered;
+        lock (_activityLock)
+        {
+            recovered = _outage.RecordSuccess();
+            _throttle.RecordSent(DateTime.UtcNow);
+        }
+
+        if (recovered is not null)
+            Report(recovered);
+
+        int pending = await _queue.GetPendingCountAsync().ConfigureAwait(false);
+
+        Report(batch.Count == 1
+            ? $"Notification delivered successfully. Pending: {pending}."
+            : $"{batch.Count} notifications delivered together. Pending: {pending}.");
+    }
+
+    private async Task HandleFailureAsync(IReadOnlyList<QueuedNotification> batch, Exception ex, long elapsedMs)
+    {
+        QueuedNotification first = batch[0];
+        string reason = DebugLogFile.Redact(NtfyErrors.Describe(ex), first.Topic);
+        bool outage = NtfyErrors.IsOutage(ex);
+
+        DebugTrace.Detail(
+            $"Delivery of {batch.Count} queue item(s) from {first.Id} failed after {elapsedMs} ms " +
+            $"(affects the whole queue: {outage})",
+            ex);
+
+        if (NtfyErrors.IsRateLimit(ex))
+        {
+            // Not the message's fault: keep it first in line and slow down.
+            int waiting = await _queue.GetPendingCountAsync().ConfigureAwait(false);
+            string? slowDown;
+            lock (_activityLock)
+            {
+                slowDown = _throttle.RecordRateLimited(
+                    waiting, DateTime.UtcNow, (ex as NtfyRateLimitException)?.RetryAfter);
+            }
+
+            if (slowDown is not null)
+                Report(slowDown);
+
+            return;
+        }
+
+        // Failing again right after another item went through means it is this item, not the network.
+        bool onlyThisItem = !_outage.IsActive && batch.Count == 1 && _failedInOutage.Contains(first.Id);
+
+        if (outage && !onlyThisItem)
+        {
+            foreach (QueuedNotification item in batch)
+                _failedInOutage.Add(item.Id);
+
+            // One line when the outage starts or changes, not one per attempt.
+            int waiting = await _queue.GetPendingCountAsync().ConfigureAwait(false);
+            string? line;
+            lock (_activityLock)
+                line = _outage.RecordFailure(reason, waiting, DateTime.UtcNow);
+
+            if (line is not null)
+                Report(line);
+
+            DebugTrace.Line($"Delivery paused until {_outage.PausedUntilUtc.ToLocalTime():HH:mm:ss}.");
+            return;
+        }
+
+        if (batch.Count > 1)
+        {
+            _sendSingly = batch.Count;
+            Report($"Joined delivery rejected: {reason}. Sending the {batch.Count} notifications one by one.");
+            return;
+        }
+
+        await _queue.MarkFailedAsync(first.Id, reason).ConfigureAwait(false);
+        Report($"Delivery rejected (attempt {first.Attempts + 1}): {reason}. Retrying later.");
+    }
+
+    private async Task SaveDeliveryConfirmationAsync(
+        IReadOnlyList<QueuedNotification> batch, CancellationToken cancellationToken)
+    {
+        string[] ids = batch.Select(item => item.Id).ToArray();
+
         while (true)
         {
             try
             {
-                await _queue.MarkSentAsync(id);
+                await _queue.RemoveAsync(ids).ConfigureAwait(false);
                 return;
             }
             catch (Exception ex)
@@ -354,10 +435,13 @@ public sealed class DeliveryWorker
                 // ntfy already accepted the message. Retry the local write only.
                 DebugTrace.Detail("Could not save confirmation of delivery", ex);
                 Report("Notification sent; could not save its delivery status locally. Retrying the save.");
-                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
             }
         }
     }
+
+    private static TimeSpan Shorter(TimeSpan wait, TimeSpan limit) =>
+        TimeSpan.FromMilliseconds(Math.Clamp(wait.TotalMilliseconds, 1, limit.TotalMilliseconds));
 
     private void Report(string message)
     {

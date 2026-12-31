@@ -6,7 +6,7 @@ namespace NotiRelay;
 /// Warning prompt about notifications that would be sent: asked at launch when old ones are
 /// waiting, and by Resume sending. Shown on top of other windows and without an owner, so it
 /// is visible even when the app starts in the tray. Closing it (X or Esc) counts as No.
-/// Nothing is sent while it is open.
+/// The notifications it asks about wait while it is open; new ones are sent.
 /// </summary>
 public partial class MissedMessagesDialog : Window
 {

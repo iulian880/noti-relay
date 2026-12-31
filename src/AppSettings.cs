@@ -1,4 +1,4 @@
-﻿
+
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -302,7 +302,9 @@ public sealed class AppSettings
         await _saveGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await Task.Run(() => WriteSettingsFile(json)).ConfigureAwait(false);
+            // Only the "last active" time changes here, so a power loss costs nothing: do not
+            // force the disk to flush every time.
+            await Task.Run(() => WriteSettingsFile(json, flushToDisk: false)).ConfigureAwait(false);
         }
         finally
         {
@@ -310,7 +312,7 @@ public sealed class AppSettings
         }
     }
 
-    private static void WriteSettingsFile(string json)
+    private static void WriteSettingsFile(string json, bool flushToDisk = true)
     {
         Directory.CreateDirectory(SettingsDirectory);
 
@@ -322,7 +324,7 @@ public sealed class AppSettings
         {
             writer.Write(json);
             writer.Flush();
-            stream.Flush(flushToDisk: true);
+            stream.Flush(flushToDisk);
         }
 
         File.Move(tempPath, SettingsPath, overwrite: true);

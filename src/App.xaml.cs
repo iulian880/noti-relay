@@ -1,5 +1,7 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 
 namespace NotiRelay;
 
@@ -10,6 +12,10 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // A small, mostly hidden window: drawing it without the graphics card saves over 50 MB
+        // and does not depend on the graphics driver.
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+
         try
         {
             string directory = Path.Combine(

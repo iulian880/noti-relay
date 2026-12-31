@@ -425,7 +425,7 @@
                     </StackPanel>
 
                     <TextBlock Style="{StaticResource SectionDesc}"
-                               Text="Optional. Sends your meetings to the phone: new, moved or cancelled meetings within about 15 seconds, today's agenda at 08:45, and a reminder 10 minutes before each meeting. Reads the classic Outlook on this PC while it is open. Meeting titles and times go through ntfy; nothing is copied into another calendar."/>
+                               Text="Optional. Sends your meetings to the phone: new, moved or cancelled meetings within about half a minute, today's agenda at 08:45, and a reminder 10 minutes before each meeting. Reads the classic Outlook on this PC while it is open. Meeting titles and times go through ntfy; nothing is copied into another calendar."/>
 
                     <WrapPanel>
                         <Button x:Name="StartCalendarButton"

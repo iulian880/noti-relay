@@ -7,25 +7,17 @@ namespace NotiRelay;
 
 public sealed class TeamsInboxWatcher
 {
-    private static readonly string StateDirectory = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "NotiRelay");
-
-    private static readonly string ProcessedPath =
-        Path.Combine(StateDirectory, "teams-processed.dat");
-
-    private static readonly string BaselinePath =
-        Path.Combine(StateDirectory, "teams-inbox-baseline.dat");
-
     private static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ChangeDebounce = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan FileStabilityDelay = TimeSpan.FromMilliseconds(250);
     private const int MaxChangedPaths = 1000;
 
-    // A file that still cannot be parsed after this many attempts (about
-    // one minute at 10 s apart) is skipped instead of retried forever.
-    internal const int MaxProcessingAttempts = 6;
+    // A file that still cannot be parsed after this many attempts (about one minute)
+    // is skipped instead of retried forever.
+    internal const int MaxProcessingAttempts = 10;
+
+    private static readonly TimeSpan CleanupInterval = TimeSpan.FromHours(6);
 
     private readonly DeliveryQueue _queue;
     private readonly Func<string> _topicProvider;
@@ -37,7 +29,8 @@ public sealed class TeamsInboxWatcher
     private HashSet<string> _changedPaths = new(StringComparer.OrdinalIgnoreCase);
     private bool _rescanRequested;
 
-    private readonly HashSet<string> _processedMessageKeys;
+    private readonly ProcessedMessages _processed;
+    private readonly ProtectedFile _baselineFile;
     private readonly HashSet<string> _baselineFileNames;
 
     private readonly Dictionary<string, FileState> _fileStates =
@@ -58,11 +51,18 @@ public sealed class TeamsInboxWatcher
 
     public string? RecoveryWarning { get; private set; }
 
+    /// <summary>How long one file may take to read before the others go ahead.</summary>
+    internal TimeSpan ReadTimeout { get; init; } = TimeSpan.FromSeconds(3);
+
+    internal Func<string, Task<string>> ReadFile { get; init; } = path => File.ReadAllTextAsync(path);
+
     /// <param name="onOlderHeld">
     /// Called on the worker thread when old messages were held after monitoring started,
     /// so the UI can ask about them.
     /// </param>
-    public TeamsInboxWatcher(
+    internal TeamsInboxWatcher(
+        string stateDirectory,
+        IByteProtection protection,
         DeliveryQueue queue,
         Func<string> topicProvider,
         Action<string> log,
@@ -73,9 +73,11 @@ public sealed class TeamsInboxWatcher
         _log = log;
         _onOlderHeld = onOlderHeld;
 
-        Directory.CreateDirectory(StateDirectory);
+        Directory.CreateDirectory(stateDirectory);
 
-        _processedMessageKeys = LoadProcessedKeys();
+        _processed = new ProcessedMessages(stateDirectory, protection);
+        RecoveryWarning = _processed.RecoveryWarning;
+        _baselineFile = new ProtectedFile(Path.Combine(stateDirectory, "teams-inbox-baseline.dat"), protection);
         _baselineFileNames = LoadBaselineFileNames();
     }
 
@@ -97,7 +99,7 @@ public sealed class TeamsInboxWatcher
 
         // On the first run, Start baselines the files retained by the cleanup.
         TeamsInboxStartupResult scan = TeamsInboxStartup.Scan(
-            inboxPath, launchTime, collectMissed && File.Exists(BaselinePath), cancellationToken);
+            inboxPath, launchTime, collectMissed && _baselineFile.Exists, cancellationToken);
         if (scan.RemovedFiles > 0)
         {
             Report($"Teams inbox cleanup removed {scan.RemovedFiles} message file(s) older than 48 hours.");
@@ -111,7 +113,7 @@ public sealed class TeamsInboxWatcher
         return MissedMessages.SelectUnsent(
             scan.RecentMessages.Where(file => (file.Message.CreatedAt ?? file.FileTimeUtc) < launchTime),
             _baselineFileNames,
-            _processedMessageKeys);
+            _processed.Keys);
     }
 
     /// <summary>Held messages from before that the user has not answered yet, oldest first.</summary>
@@ -174,7 +176,7 @@ public sealed class TeamsInboxWatcher
         _inboxPath = Path.GetFullPath(inboxPath);
 
         // First run: ignore files from before startup, keeping arrivals during cleanup live.
-        if (!File.Exists(BaselinePath))
+        if (!_baselineFile.Exists)
         {
             string[] existingFiles = Directory.GetFiles(
                 _inboxPath,
@@ -288,6 +290,7 @@ public sealed class TeamsInboxWatcher
         using FileSystemWatcher? watcher = WatchInbox();
         TimeSpan interval = watcher is null ? PollInterval : ReconcileInterval;
         DateTime reconcileAtUtc = DateTime.MinValue;
+        DateTime cleanupAtUtc = DateTime.UtcNow + CleanupInterval;
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -299,10 +302,9 @@ public sealed class TeamsInboxWatcher
                 DateTime now = DateTime.UtcNow;
                 if (rescan || now >= reconcileAtUtc)
                 {
-                    HashSet<string>? inbox = ReadInboxPaths();
-                    reconcileAtUtc = DateTime.UtcNow + (inbox is null ? PollInterval : interval);
-                    if (inbox is not null)
-                        paths = inbox;
+                    IReadOnlyList<string>? changed = FindChangedFiles();
+                    reconcileAtUtc = DateTime.UtcNow + (changed is null ? PollInterval : interval);
+                    paths.UnionWith(changed ?? []);
                 }
 
                 foreach (var (path, state) in PendingFiles())
@@ -313,6 +315,12 @@ public sealed class TeamsInboxWatcher
 
                 if (paths.Count > 0)
                     await ScanInboxAsync(paths, cancellationToken);
+
+                if (now >= cleanupAtUtc)
+                {
+                    cleanupAtUtc = now + CleanupInterval;
+                    RemoveOldFiles(now, cancellationToken);
+                }
 
                 DateTime nextCheckUtc = PendingFiles()
                     .Select(entry => entry.Value.ReadyAtUtc)
@@ -434,18 +442,19 @@ public sealed class TeamsInboxWatcher
         }
     }
 
-    // The PC slept through the scan pause: messages written while it slept and synced only
-    // now are from before, so they are asked about instead of sent.
+    // The PC slept through the scan pause. What was written shortly before it woke up is still
+    // news and is sent; older messages that sync only now are asked about first.
     private void NoticeSleep(DateTimeOffset pausedUtc, DateTimeOffset resumedUtc)
     {
         if (!MissedMessages.SleptBetween(pausedUtc, resumedUtc))
             return;
 
-        _held.MoveCutoff(resumedUtc);
+        _held.MoveCutoff(resumedUtc - MissedMessages.StillNews);
 
         Report(
             $"Teams monitoring resumed after about {FormatGap(resumedUtc - pausedUtc)} " +
-            "(the PC slept). Older Teams messages are held until you answer.");
+            $"(the PC slept). Teams messages older than {MissedMessages.StillNews.TotalMinutes:0} " +
+            "minutes are held until you answer.");
     }
 
     private static string FormatGap(TimeSpan gap) =>
@@ -461,10 +470,7 @@ public sealed class TeamsInboxWatcher
         {
             // Record the keys, not just the file names: a later OneDrive touch on a
             // skipped file must not send it after all.
-            foreach (MissedTeamsMessage missed in decided.ToSkip)
-                _processedMessageKeys.Add(missed.Key);
-
-            SaveProcessedKeys();
+            _processed.Add(decided.ToSkip.Select(missed => missed.Key).ToArray(), DateTimeOffset.UtcNow);
             _held.Remove(decided.ToSkip.Select(missed => missed.Key));
 
             Report($"Missed Teams messages skipped: {decided.ToSkip.Count}.");
@@ -495,7 +501,7 @@ public sealed class TeamsInboxWatcher
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!_processedMessageKeys.Contains(missed.Key))
+            if (!_processed.Contains(missed.Key))
             {
                 TeamsInboxMessage message = missed.Message;
 
@@ -511,18 +517,7 @@ public sealed class TeamsInboxWatcher
                     topic,
                     new DeliveryOrigin(NotificationCategory.Teams, message.DetectedAtUtc, message.CreatedAt));
 
-                _processedMessageKeys.Add(missed.Key);
-
-                try
-                {
-                    SaveProcessedKeys();
-                }
-                catch
-                {
-                    _processedMessageKeys.Remove(missed.Key);
-                    throw;
-                }
-
+                _processed.Add([missed.Key], DateTimeOffset.UtcNow);
                 queued++;
             }
 
@@ -535,18 +530,32 @@ public sealed class TeamsInboxWatcher
     private IEnumerable<KeyValuePair<string, FileState>> PendingFiles() =>
         _fileStates.Where(entry => !entry.Value.Processed && !_held.ContainsFile(Path.GetFileName(entry.Key)));
 
-    private HashSet<string>? ReadInboxPaths()
+    // Files that are new or differ from what was last seen, or null when the folder cannot be
+    // read. One listing gives size and time for all files; asking for each file separately is
+    // about 25 times slower and grows with every message in the folder.
+    private IReadOnlyList<string>? FindChangedFiles()
     {
         try
         {
-            var present = new HashSet<string>(
-                Directory.GetFiles(_inboxPath, "*.json", SearchOption.TopDirectoryOnly),
-                StringComparer.OrdinalIgnoreCase);
+            var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var changed = new List<string>();
+
+            foreach (FileInfo file in new DirectoryInfo(_inboxPath)
+                         .EnumerateFiles("*.json", SearchOption.TopDirectoryOnly))
+            {
+                present.Add(file.FullName);
+
+                if (!_fileStates.TryGetValue(file.FullName, out FileState? state) ||
+                    state.Length != file.Length || state.LastWriteTimeUtc != file.LastWriteTimeUtc)
+                {
+                    changed.Add(file.FullName);
+                }
+            }
 
             foreach (string oldPath in _fileStates.Keys.Where(path => !present.Contains(path)).ToList())
                 _fileStates.Remove(oldPath);
 
-            return present;
+            return changed;
         }
         catch (Exception ex)
         {
@@ -554,6 +563,26 @@ public sealed class TeamsInboxWatcher
             Report("Cannot scan Teams inbox: " + ex.Message);
             return null;
         }
+    }
+
+    // The 48-hour cleanup done at launch, repeated for a PC that runs for days.
+    private void RemoveOldFiles(DateTime nowUtc, CancellationToken cancellationToken)
+    {
+        DateTime cutoff = nowUtc - TeamsInboxStartup.KeepFor;
+        List<string> old = _fileStates
+            .Where(entry => entry.Value.Processed && entry.Value.LastWriteTimeUtc < cutoff &&
+                            !_held.ContainsFile(Path.GetFileName(entry.Key)))
+            .Select(entry => entry.Key)
+            .ToList();
+
+        if (old.Count == 0)
+            return;
+
+        int removed = TeamsInboxStartup.Scan(
+            _inboxPath, new DateTimeOffset(nowUtc), collectRecentMessages: false, cancellationToken, old).RemovedFiles;
+
+        if (removed > 0)
+            Report($"Teams inbox cleanup removed {removed} message file(s) older than 48 hours.");
     }
 
     private async Task ScanInboxAsync(IEnumerable<string> paths, CancellationToken cancellationToken)
@@ -605,8 +634,8 @@ public sealed class TeamsInboxWatcher
                     state.LastWriteTimeUtc = info.LastWriteTimeUtc;
                     state.StableAfterUtc = now.UtcDateTime + FileStabilityDelay;
                     state.Processed = false;
-                    state.FailedAttempts = 0;
-                    state.RetryAfterUtc = DateTime.MinValue;
+                    state.Reading = null;
+                    state.ResetRetries();
                 }
 
                 // Two observations must be separated in time even during a burst of file events.
@@ -626,7 +655,7 @@ public sealed class TeamsInboxWatcher
             catch (Exception ex)
             {
                 if (_fileStates.TryGetValue(path, out FileState? state))
-                    state.RetryAfterUtc = DateTime.UtcNow.AddSeconds(10);
+                    state.ScheduleRetry(DateTime.UtcNow);
 
                 DebugTrace.Detail(
                     $"Teams file processing error ({Path.GetFileName(path)})", ex);
@@ -668,9 +697,21 @@ public sealed class TeamsInboxWatcher
     {
         try
         {
-            string json = await File.ReadAllTextAsync(
-                path,
-                cancellationToken);
+            // OneDrive may still be downloading this file. The read goes on in the background
+            // and is picked up later, so one slow file does not hold back the others.
+            state.Reading ??= Task.Run(() => ReadFile(path), CancellationToken.None);
+            Task<string> reading = state.Reading;
+            await Task.WhenAny(reading, Task.Delay(ReadTimeout, cancellationToken));
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!reading.IsCompleted)
+            {
+                RetryLater(state, "OneDrive is still downloading a file.", path, countAttempt: false);
+                return;
+            }
+
+            state.Reading = null;
+            string json = await reading;
 
             if (!TeamsMessageParser.TryParse(
                     json,
@@ -693,7 +734,7 @@ public sealed class TeamsInboxWatcher
 
             string messageKey = MissedMessages.MessageKey(message);
 
-            if (_processedMessageKeys.Contains(messageKey))
+            if (_processed.Contains(messageKey))
             {
                 state.Processed = true;
                 return;
@@ -748,21 +789,10 @@ public sealed class TeamsInboxWatcher
                 new DeliveryOrigin(NotificationCategory.Teams, message.DetectedAtUtc, message.CreatedAt));
 
             // Persist processed ID after the durable queue operation.
-            _processedMessageKeys.Add(messageKey);
-
-            try
-            {
-                SaveProcessedKeys();
-            }
-            catch
-            {
-                _processedMessageKeys.Remove(messageKey);
-                throw;
-            }
+            _processed.Add([messageKey], DateTimeOffset.UtcNow);
 
             state.Processed = true;
-            state.RetryAfterUtc = DateTime.MinValue;
-            state.FailedAttempts = 0;
+            state.ResetRetries();
 
             Report(added
                 ? $"Teams message queued: {sender}. " +
@@ -797,8 +827,7 @@ public sealed class TeamsInboxWatcher
         DateTimeOffset writtenUtc,
         FileState state)
     {
-        state.RetryAfterUtc = DateTime.MinValue;
-        state.FailedAttempts = 0;
+        state.ResetRetries();
 
         FromBeforeOutcome outcome = _held.Add(new MissedTeamsMessage(
             new[] { Path.GetFileName(path) },
@@ -817,17 +846,7 @@ public sealed class TeamsInboxWatcher
         if (outcome != FromBeforeOutcome.Skip)
             return;
 
-        _processedMessageKeys.Add(messageKey);
-
-        try
-        {
-            SaveProcessedKeys();
-        }
-        catch
-        {
-            _processedMessageKeys.Remove(messageKey);
-            throw;
-        }
+        _processed.Add([messageKey], DateTimeOffset.UtcNow);
 
         state.Processed = true;
         _scanSkipped++;
@@ -841,21 +860,12 @@ public sealed class TeamsInboxWatcher
         string messageKey = MissedMessages.MessageKey(message);
 
         state.Processed = true;
-        state.RetryAfterUtc = DateTime.MinValue;
-        state.FailedAttempts = 0;
+        state.ResetRetries();
 
-        if (!_processedMessageKeys.Add(messageKey))
+        if (_processed.Contains(messageKey))
             return;
 
-        try
-        {
-            SaveProcessedKeys();
-        }
-        catch
-        {
-            _processedMessageKeys.Remove(messageKey);
-            throw;
-        }
+        _processed.Add([messageKey], DateTimeOffset.UtcNow);
 
         Report("Teams message skipped, nothing to forward: " + reason);
     }
@@ -875,7 +885,6 @@ public sealed class TeamsInboxWatcher
             // Give up on this file version; a later change to the file
             // (e.g. OneDrive finishing a sync) resets the state and retries.
             state.Processed = true;
-            state.RetryAfterUtc = DateTime.MinValue;
 
             Report(
                 $"Teams file skipped after {state.FailedAttempts} " +
@@ -884,7 +893,7 @@ public sealed class TeamsInboxWatcher
             return;
         }
 
-        state.RetryAfterUtc = DateTime.UtcNow.AddSeconds(10);
+        state.ScheduleRetry(DateTime.UtcNow);
 
         if (DateTime.UtcNow - state.LastErrorLoggedUtc <
             TimeSpan.FromSeconds(30))
@@ -897,189 +906,37 @@ public sealed class TeamsInboxWatcher
         Report("Teams inbox retry scheduled: " + reason);
     }
 
-    private HashSet<string> LoadProcessedKeys()
-    {
-        if (!File.Exists(ProcessedPath))
-            return new HashSet<string>(StringComparer.Ordinal);
-
-        try
-        {
-            byte[] encrypted = File.ReadAllBytes(ProcessedPath);
-
-            byte[] decrypted = ProtectedData.Unprotect(
-                encrypted,
-                null,
-                DataProtectionScope.CurrentUser);
-
-            try
-            {
-                string[] keys =
-                    JsonSerializer.Deserialize<string[]>(decrypted)
-                    ?? Array.Empty<string>();
-
-                return new HashSet<string>(
-                    keys,
-                    StringComparer.Ordinal);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(decrypted);
-            }
-        }
-        catch (Exception ex) when (
-            ex is CryptographicException ||
-            ex is JsonException ||
-            ex is FormatException ||
-            ex is IOException)
-        {
-            string backupPath = ProcessedPath +
-                ".unreadable-" +
-                DateTime.UtcNow.ToString("yyyyMMddHHmmss");
-
-            try
-            {
-                File.Move(ProcessedPath, backupPath);
-
-                RecoveryWarning =
-                    "Teams processed-message registry was unreadable. " +
-                    "Original preserved as " +
-                    Path.GetFileName(backupPath) + ".";
-            }
-            catch (Exception moveException)
-            {
-                RecoveryWarning =
-                    "Teams processed-message registry recovery failed: " +
-                    moveException.Message;
-            }
-
-            return new HashSet<string>(StringComparer.Ordinal);
-        }
-    }
-
     private HashSet<string> LoadBaselineFileNames()
     {
-        var names = new HashSet<string>(
-            StringComparer.OrdinalIgnoreCase);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (!File.Exists(BaselinePath))
+        if (!_baselineFile.Exists)
             return names;
 
         try
         {
-            byte[] encrypted = File.ReadAllBytes(BaselinePath);
-
-            byte[] decrypted = ProtectedData.Unprotect(
-                encrypted,
-                null,
-                DataProtectionScope.CurrentUser);
-
-            try
-            {
-                string[] stored =
-                    JsonSerializer.Deserialize<string[]>(decrypted)
-                    ?? Array.Empty<string>();
-
-                foreach (string name in stored)
-                    names.Add(name);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(decrypted);
-            }
+            names.UnionWith(_baselineFile.Read(plain => JsonSerializer.Deserialize<string[]>(plain)) ?? []);
         }
-        catch (Exception ex) when (
-            ex is CryptographicException ||
-            ex is JsonException ||
-            ex is FormatException ||
-            ex is IOException)
+        catch (Exception ex) when (ex is CryptographicException or JsonException or FormatException or IOException)
         {
-            string backupPath = BaselinePath +
-                ".unreadable-" +
-                DateTime.UtcNow.ToString("yyyyMMddHHmmss");
-
             try
             {
-                File.Move(BaselinePath, backupPath);
-
                 RecoveryWarning =
                     "Teams inbox baseline was unreadable. " +
-                    "Original preserved as " +
-                    Path.GetFileName(backupPath) + ".";
+                    "Original preserved as " + _baselineFile.SetAside() + ".";
             }
             catch (Exception moveException)
             {
-                RecoveryWarning =
-                    "Teams inbox baseline recovery failed: " +
-                    moveException.Message;
+                RecoveryWarning = "Teams inbox baseline recovery failed: " + moveException.Message;
             }
         }
 
         return names;
     }
 
-    private void SaveBaselineFileNames()
-    {
-        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(
-            _baselineFileNames.OrderBy(
-                name => name,
-                StringComparer.OrdinalIgnoreCase).ToArray());
-
-        byte[] encrypted = ProtectedData.Protect(
-            plain,
-            null,
-            DataProtectionScope.CurrentUser);
-
-        string temporaryPath = BaselinePath + ".tmp";
-
-        try
-        {
-            File.WriteAllBytes(temporaryPath, encrypted);
-
-            File.Move(
-                temporaryPath,
-                BaselinePath,
-                overwrite: true);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plain);
-            CryptographicOperations.ZeroMemory(encrypted);
-
-            if (File.Exists(temporaryPath))
-                File.Delete(temporaryPath);
-        }
-    }
-
-    private void SaveProcessedKeys()
-    {
-        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(
-            _processedMessageKeys.OrderBy(key => key).ToArray());
-
-        byte[] encrypted = ProtectedData.Protect(
-            plain,
-            null,
-            DataProtectionScope.CurrentUser);
-
-        string temporaryPath = ProcessedPath + ".tmp";
-
-        try
-        {
-            File.WriteAllBytes(temporaryPath, encrypted);
-
-            File.Move(
-                temporaryPath,
-                ProcessedPath,
-                overwrite: true);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plain);
-            CryptographicOperations.ZeroMemory(encrypted);
-
-            if (File.Exists(temporaryPath))
-                File.Delete(temporaryPath);
-        }
-    }
+    private void SaveBaselineFileNames() => _baselineFile.Write(
+        JsonSerializer.SerializeToUtf8Bytes(
+            _baselineFileNames.Order(StringComparer.OrdinalIgnoreCase).ToArray()));
 
     private void Report(string message)
     {
@@ -1103,6 +960,12 @@ public sealed class TeamsInboxWatcher
         public DateTime RetryAfterUtc { get; set; }
         public DateTime LastErrorLoggedUtc { get; set; }
         public int FailedAttempts { get; set; }
+
+        /// <summary>A read that has not finished yet.</summary>
+        public Task<string>? Reading { get; set; }
+
+        private int _retries;
+
         public DateTime ReadyAtUtc => StableAfterUtc > RetryAfterUtc ? StableAfterUtc : RetryAfterUtc;
 
         public FileState(long length, DateTime lastWriteTimeUtc)
@@ -1111,6 +974,20 @@ public sealed class TeamsInboxWatcher
             LastWriteTimeUtc = lastWriteTimeUtc;
             DetectedAtUtc = DateTimeOffset.UtcNow;
             StableAfterUtc = DetectedAtUtc.UtcDateTime + FileStabilityDelay;
+        }
+
+        /// <summary>Soon at first (OneDrive usually finishes within a second), then every 10 s.</summary>
+        public void ScheduleRetry(DateTime nowUtc)
+        {
+            RetryAfterUtc = nowUtc.AddSeconds(Math.Min(10, 0.5 * Math.Pow(2, Math.Min(_retries, 10))));
+            _retries++;
+        }
+
+        public void ResetRetries()
+        {
+            _retries = 0;
+            FailedAttempts = 0;
+            RetryAfterUtc = DateTime.MinValue;
         }
     }
 }

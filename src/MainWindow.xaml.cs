@@ -1,32 +1,23 @@
-
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
-using Windows.UI.Notifications;
+using Microsoft.Win32;
 using Windows.UI.Notifications.Management;
 
 namespace NotiRelay;
 
 public partial class MainWindow : Window
 {
-    private readonly DispatcherTimer _pollTimer;
-    private readonly HashSet<uint> _seenNotificationIds = new();
     private readonly CancellationTokenSource _startupCancellation = new();
 
-    private readonly HttpClient _httpClient = new(new HttpClientHandler
-    {
-        DefaultProxyCredentials = CredentialCache.DefaultCredentials
-    })
-    {
-        Timeout = TimeSpan.FromSeconds(15)
-    };
+    private readonly HttpClient _httpClient = NtfyClient.CreateHttpClient();
 
     private readonly AppSettings _settings;
     private readonly DeliveryQueue _deliveryQueue;
@@ -46,10 +37,8 @@ public partial class MainWindow : Window
     private readonly System.Drawing.Icon _trayImage;
     private readonly System.Windows.Forms.NotifyIcon _trayIcon;
 
-    private UserNotificationListener? _listener;
-    private NtfyClient? _ntfy;
+    private readonly OutlookToastWatcher _outlookToasts;
 
-    private bool _isPolling;
     private bool _isRunning;
     private bool _isTeamsInboxRunning;
     private bool _isShuttingDown;
@@ -67,9 +56,14 @@ public partial class MainWindow : Window
     private IReadOnlyList<string> _debugTopics = Array.Empty<string>();
     private bool _debugWriteWarned;
 
-    // Sending to ntfy is held until the launch question is answered, and while the user
-    // has pressed Stop sending.
+    // Closed while the user has pressed Stop sending.
     private readonly SendingGate _sendingGate = new();
+
+    // Notifications from before this start wait in the queue until it is answered.
+    private bool _launchQuestionPending = true;
+
+    // Several network events come together; ntfy.sh is retried once they settle.
+    private readonly DispatcherTimer _connectionTimer;
     private System.Windows.Forms.ToolStripMenuItem? _traySendingItem;
     private bool _resumeInProgress;
     private readonly ActionDebounce _sendingToggleDebounce = new(TimeSpan.FromMilliseconds(700));
@@ -84,7 +78,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _heartbeatTimer;
     private Task _periodicHeartbeat = Task.CompletedTask;
 
-    private readonly List<MissedOutlookToast> _missedOutlook = new();
+    private List<MissedOutlookToast> _missedOutlook = new();
     private DeliveryQueueWindow? _deliveryQueueWindow;
 
     // Older Teams messages that show up after launch are asked about once the inbox has
@@ -93,9 +87,6 @@ public partial class MainWindow : Window
 
     // One warning prompt at a time (launch question, Resume sending, older Teams messages).
     private bool _promptOpen;
-
-    private sealed record MissedOutlookToast(
-        string Text, DateTimeOffset CreatedAt, DateTimeOffset DetectedAtUtc, string QueueId);
 
     private enum StatusKind { Neutral, Success, Warning, Error }
 
@@ -116,9 +107,9 @@ public partial class MainWindow : Window
 
         _previousActiveUtc = _settings.LastActiveUtc;
 
-        // Record that NotiRelay is running (every 30 s, on every forwarded toast, on exit
+        // Record that NotiRelay is running (every 2 minutes, on every forwarded toast, on exit
         // and when Windows signs out), so the next launch knows what was missed.
-        _heartbeatTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        _heartbeatTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
         _heartbeatTimer.Tick += (_, _) =>
         {
             if (!_isShuttingDown && !_sessionEnding && _periodicHeartbeat.IsCompleted)
@@ -130,7 +121,7 @@ public partial class MainWindow : Window
 
         TeamsInboxPathBox.Text = _settings.TeamsInboxPath;
 
-        _deliveryQueue = new DeliveryQueue();
+        _deliveryQueue = new DeliveryQueue(AppData.Folder, AppData.Protection);
 
         _deliveryWorker = new DeliveryWorker(
             _deliveryQueue,
@@ -138,7 +129,24 @@ public partial class MainWindow : Window
             LogFromWorker,
             _sendingGate);
 
+        _connectionTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _connectionTimer.Tick += (_, _) =>
+        {
+            _connectionTimer.Stop();
+            _deliveryWorker.ConnectionMayBeBack();
+        };
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+        _outlookToasts = new OutlookToastWatcher(
+            _deliveryQueue,
+            () => _settings.GetTopicFor(NotificationCategory.Outlook),
+            LogFromOutlook,
+            () => Dispatcher.BeginInvoke(new Action(() => _ = SaveHeartbeatAsync())));
+
         _calendarWatcher = new CalendarWatcher(
+            AppData.Folder,
+            new OutlookCalendarReader(),
             _deliveryQueue,
             () => _settings.GetTopicFor(NotificationCategory.Calendar),
             LogFromWorker);
@@ -150,6 +158,8 @@ public partial class MainWindow : Window
             ShowBatteryStatus);
 
         _teamsInboxWatcher = new TeamsInboxWatcher(
+            AppData.Folder,
+            AppData.Protection,
             _deliveryQueue,
             () => _settings.GetTopicFor(NotificationCategory.Teams),
             LogFromWorker,
@@ -176,13 +186,6 @@ public partial class MainWindow : Window
             StartDebugLog("NotiRelay started with Debugging on");
         else
             UpdateDebugButton();
-
-        _pollTimer = new DispatcherTimer
-        {
-            Interval = TimeSpan.FromSeconds(2)
-        };
-
-        _pollTimer.Tick += PollTimer_Tick;
 
         // The confirmation is the user's own, remembered choice; the app never ticks it.
         _suppressConsentToggle = true;
@@ -218,9 +221,8 @@ public partial class MainWindow : Window
                 _teamsInboxWatcher.RecoveryWarning);
         }
 
-        // Previously queued notifications wait for the launch question: nothing is sent
-        // until the user answers it (or there is nothing old to ask about).
-        _sendingGate.Hold(SendingHold.LaunchQuestion);
+        // Notifications left from the previous run wait in the queue for the launch question;
+        // new ones are sent right away.
         _deliveryWorker.Start();
 
         Loaded += OnMainWindowLoaded;
@@ -268,31 +270,26 @@ public partial class MainWindow : Window
     // MESSAGES MISSED WHILE THE APP WAS CLOSED
     // ==========================================
 
-    private void TryCaptureMissedOutlook(UserNotification item, DateTimeOffset detectedAtUtc)
+    private void OnNetworkChanged(object? sender, EventArgs e) => ConnectionMayBeBack();
+
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
     {
-        try
+        if (e.Mode == PowerModes.Resume)
+            ConnectionMayBeBack();
+    }
+
+    // Any thread.
+    private void ConnectionMayBeBack()
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+
+        Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (!MissedMessages.IsMissedOutlook(item.CreationTime, _previousActiveUtc))
-                return;
-
-            if (!IsSupportedApp(item.AppInfo?.DisplayInfo?.DisplayName ?? string.Empty))
-                return;
-
-            string text = ExtractNotificationText(item);
-
-            if (string.IsNullOrWhiteSpace(text))
-                return;
-
-            _missedOutlook.Add(new MissedOutlookToast(
-                text,
-                item.CreationTime,
-                detectedAtUtc,
-                $"{item.Id}:{item.CreationTime.UtcDateTime.Ticks}"));
-        }
-        catch (Exception ex)
-        {
-            AddLog("A notification could not be checked for missed messages: " + ex.Message, ex);
-        }
+            _connectionTimer.Stop();
+            if (!_isShuttingDown)
+                _connectionTimer.Start();
+        }));
     }
 
     private async Task<PendingSnapshot> SnapshotQueueAsync()
@@ -309,7 +306,7 @@ public partial class MainWindow : Window
     }
 
     // Asked at launch when anything old would be sent: unsent queue items from before,
-    // Teams messages and Outlook toasts missed while closed. Sending stays held until then.
+    // Teams messages and Outlook toasts missed while closed. Only these wait for the answer.
     private async Task AskAboutBacklogAtLaunchAsync(PendingSnapshot backlog)
     {
         try
@@ -341,7 +338,7 @@ public partial class MainWindow : Window
                 oldest?.LocalDateTime,
                 DateTime.Now);
 
-            AddLog("Not sent yet: " + details + ". Nothing is sent until you answer.");
+            AddLog("Not sent yet: " + details + ". They wait until you answer; new ones are sent.");
 
             bool send = AskPrompt(MissedMessages.LaunchPrompt(details));
 
@@ -355,12 +352,14 @@ public partial class MainWindow : Window
 
             await ResolveMissedOutlookAsync(send);
 
-            if (!send && queuedCount > 0 &&
-                !await DiscardQueuedAsync(backlog.Ids, "from before"))
+            if (send)
+            {
+                await _deliveryQueue.ReleaseHeldAsync();
+            }
+            else if (queuedCount > 0 && !await DiscardQueuedAsync(backlog.Ids, "from before"))
             {
                 // Better held than sent against the user's answer.
-                _sendingGate.Hold(SendingHold.StoppedByUser);
-                AddLog("Sending stays stopped so they are not sent. Press Resume sending to try again.");
+                AddLog("They stay unsent; you will be asked again at the next start.");
             }
 
             AddLog(send
@@ -371,8 +370,7 @@ public partial class MainWindow : Window
         {
             if (!_isShuttingDown && !_sessionEnding)
             {
-                _sendingGate.Release(SendingHold.LaunchQuestion);
-                UpdateSendingControls();
+                _launchQuestionPending = false;
 
                 // Held while the launch question was open, or after a Yes that did not list them.
                 if (_teamsInboxWatcher.UndecidedHeld().Count > 0)
@@ -409,7 +407,7 @@ public partial class MainWindow : Window
             return;
 
         // Another question is open or the launch question is still to come: ask afterwards.
-        if (_promptOpen || _sendingGate.IsHeld(SendingHold.LaunchQuestion))
+        if (_promptOpen || _launchQuestionPending)
         {
             ScheduleOlderTeamsQuestion();
             return;
@@ -429,7 +427,7 @@ public partial class MainWindow : Window
                 held[0].SortTimeUtc.LocalDateTime,
                 DateTime.Now);
 
-            AddLog("Not sent yet: " + details + ". Nothing is sent until you answer.");
+            AddLog("Not sent yet: " + details + ". They wait until you answer; new ones are sent.");
 
             bool send = AskPrompt(MissedMessages.OlderTeamsPrompt(details));
 
@@ -818,15 +816,15 @@ public partial class MainWindow : Window
         if (_isShuttingDown || !_sendingToggleDebounce.TryAccept(DateTime.UtcNow))
             return;
 
-        if (_sendingGate.IsHeld(SendingHold.StoppedByUser))
-            await ResumeSendingAsync();
-        else
+        if (_sendingGate.IsOpen)
             await StopSendingAsync();
+        else
+            await ResumeSendingAsync();
     }
 
     private async Task StopSendingAsync()
     {
-        _sendingGate.Hold(SendingHold.StoppedByUser);
+        _sendingGate.Close();
         UpdateSendingControls();
 
         int pending = 0;
@@ -875,7 +873,7 @@ public partial class MainWindow : Window
                 }
             }
 
-            _sendingGate.Release(SendingHold.StoppedByUser);
+            _sendingGate.Open();
             UpdateSendingControls();
             AddLog("Sending resumed.");
         }
@@ -891,7 +889,7 @@ public partial class MainWindow : Window
 
     private void UpdateSendingControls()
     {
-        bool stopped = _sendingGate.IsHeld(SendingHold.StoppedByUser);
+        bool stopped = !_sendingGate.IsOpen;
 
         SendingButton.Content = stopped ? "Resume sending" : "Stop sending";
         SendingButton.Style = (Style)FindResource(stopped ? "Primary" : "DangerButton");
@@ -908,7 +906,7 @@ public partial class MainWindow : Window
     // Stopping Teams or Outlook only stops capturing; say so when the queue is still sending.
     private async Task HintWaitingAfterSourceStopAsync()
     {
-        if (_sendingGate.IsHeld(SendingHold.StoppedByUser))
+        if (!_sendingGate.IsOpen)
             return;
 
         try
@@ -952,7 +950,7 @@ public partial class MainWindow : Window
                 await _deliveryQueue.EnqueueAsync(
                     toast.QueueId,
                     MissedMessages.Body(
-                        BuildNtfyPayload(toast.Text, toast.CreatedAt),
+                        toast.Text,
                         toast.CreatedAt.LocalDateTime,
                         nowLocal),
                     MissedMessages.Title("OUTLOOK"),
@@ -1129,7 +1127,8 @@ public partial class MainWindow : Window
         AddLog("NotiRelay graceful shutdown started.");
 
         // Stop accepting new Windows toast notifications.
-        _pollTimer.Stop();
+        _connectionTimer.Stop();
+        _outlookToasts.Stop();
         _isRunning = false;
         SetRunningState(false);
 
@@ -1746,19 +1745,11 @@ public partial class MainWindow : Window
         {
             SaveEnteredTopicIfAny();
 
-            _ntfy = GetNtfyClient();
+            RequireTopic();
 
-            _listener ??= UserNotificationListener.Current;
+            SetStatus(ListenerStatus, "Checking Windows notification access…", StatusKind.Neutral);
 
-            var access = _listener.GetAccessStatus();
-
-            if (access != UserNotificationListenerAccessStatus.Allowed)
-            {
-                SetStatus(ListenerStatus,
-                    "Requesting Windows notification access…", StatusKind.Neutral);
-
-                access = await _listener.RequestAccessAsync();
-            }
+            var access = await _outlookToasts.RequestAccessAsync();
 
             if (access != UserNotificationListenerAccessStatus.Allowed)
             {
@@ -1773,34 +1764,21 @@ public partial class MainWindow : Window
                 return false;
             }
 
-            // Existing notifications are not forwarded by the poll. At launch, the Outlook
-            // ones that appeared after NotiRelay last ran are kept aside for the
-            // "send what you missed?" question.
-            var current = await _listener.GetNotificationsAsync(
-                NotificationKinds.Toast);
-            DateTimeOffset detectedAtUtc = DateTimeOffset.UtcNow;
+            // Existing notifications are not forwarded. At launch, the Outlook ones that
+            // appeared after NotiRelay last ran are kept aside for the "send what you
+            // missed?" question.
+            var (existing, missed) = await _outlookToasts.StartAsync(
+                captureMissed ? _previousActiveUtc : null);
 
-            _seenNotificationIds.Clear();
-            _missedOutlook.Clear();
-
-            foreach (var item in current)
-            {
-                _seenNotificationIds.Add(item.Id);
-
-                if (captureMissed)
-                    TryCaptureMissedOutlook(item, detectedAtUtc);
-            }
-
+            _missedOutlook = missed;
             _isRunning = true;
-
-            _pollTimer.Start();
 
             SetRunningState(true);
 
             SetStatus(ListenerStatus,
                 _missedOutlook.Count > 0
                     ? $"Outlook monitoring active. Missed while closed: {_missedOutlook.Count}."
-                    : $"Outlook monitoring active. Existing notifications ignored: {current.Count}.",
+                    : $"Outlook monitoring active. Existing notifications ignored: {existing}.",
                 StatusKind.Success);
 
             AddLog(automatic
@@ -1820,162 +1798,6 @@ public partial class MainWindow : Window
 
             return false;
         }
-    }
-
-    // ==========================================
-    // WINDOWS NOTIFICATION DETECTION AND QUEUING
-    // ==========================================
-
-    private async void PollTimer_Tick(object? sender, EventArgs e)
-    {
-        if (!_isRunning ||
-            _isPolling ||
-            _listener is null ||
-            _isShuttingDown)
-        {
-            return;
-        }
-
-        _isPolling = true;
-
-        try
-        {
-            var notifications =
-                await _listener.GetNotificationsAsync(
-                    NotificationKinds.Toast);
-            DateTimeOffset detectedAtUtc = DateTimeOffset.UtcNow;
-
-            foreach (var notification in notifications)
-            {
-                if (!_isRunning || _isShuttingDown)
-                    break;
-
-                if (_seenNotificationIds.Contains(notification.Id))
-                    continue;
-
-                string appName =
-                    notification.AppInfo?.DisplayInfo?.DisplayName
-                    ?? string.Empty;
-
-                AddLog($"Detected notification app: '{appName}'");
-
-                if (!IsSupportedApp(appName))
-                {
-                    _seenNotificationIds.Add(notification.Id);
-                    continue;
-                }
-
-                string messageText =
-                    ExtractNotificationText(notification);
-
-                if (string.IsNullOrWhiteSpace(messageText))
-                {
-                    _seenNotificationIds.Add(notification.Id);
-
-                    AddLog(
-                        "A notification had no readable text; skipped.");
-
-                    continue;
-                }
-
-                RequireTopic();
-                string topic = _settings.GetTopicFor(NotificationCategory.Outlook);
-
-                string payload = BuildNtfyPayload(
-                    messageText,
-                    notification.CreationTime);
-
-                // The listener only forwards Outlook notifications; Teams is ingested from the OneDrive inbox.
-                string title = "OUTLOOK";
-
-                string queueId =
-                    $"{notification.Id}:{notification.CreationTime.UtcDateTime.Ticks}";
-
-                bool added = await _deliveryQueue.EnqueueAsync(
-                    queueId,
-                    payload,
-                    title,
-                    "urgent",
-                    topic,
-                    new DeliveryOrigin(NotificationCategory.Outlook, detectedAtUtc, notification.CreationTime));
-
-                _seenNotificationIds.Add(notification.Id);
-
-                // Forwarded toasts must never be offered again as "missed", even if
-                // the app is killed before the next heartbeat.
-                await SaveHeartbeatAsync();
-
-                int pending =
-                    await _deliveryQueue.GetPendingCountAsync();
-
-                if (added)
-                {
-                    AddLog(
-                        $"{appName} notification saved to delivery queue. " +
-                        $"Pending: {pending}.");
-                }
-                else
-                {
-                    AddLog(
-                        $"{appName} notification already exists in delivery queue.");
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            AddLog(
-                "Windows notification detection/queue error: " +
-                ex.Message, ex);
-        }
-        finally
-        {
-            _isPolling = false;
-        }
-    }
-
-    private static bool IsSupportedApp(string appDisplayName)
-    {
-        // Teams messages are ingested from the OneDrive inbox (Power Automate), not from toasts.
-        // The Windows listener only handles Outlook notifications.
-        return appDisplayName.Contains(
-            "Outlook",
-            StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ExtractNotificationText(
-        UserNotification notification)
-    {
-        try
-        {
-            var binding = notification.Notification?
-                .Visual?
-                .GetBinding(KnownNotificationBindings.ToastGeneric);
-
-            if (binding is null)
-                return string.Empty;
-
-            var pieces = binding.GetTextElements()
-                .Select(element => element.Text?.Trim())
-                .Where(text => !string.IsNullOrWhiteSpace(text))
-                .ToList();
-
-            return string.Join("\n", pieces!);
-        }
-        catch
-        {
-            return string.Empty;
-        }
-    }
-
-    private static string BuildNtfyPayload(
-        string content,
-        DateTimeOffset createdAt)
-    {
-        const int maxContentLength = 2500;
-
-        return content.Length > maxContentLength
-            ? content[..maxContentLength] + "… [truncated]"
-            : content;
     }
 
     // ==========================================
@@ -2001,6 +1823,15 @@ public partial class MainWindow : Window
         }
     }
 
+    // Any thread; AddLog moves to the UI thread itself.
+    private void LogFromOutlook(string message, Exception? ex)
+    {
+        if (ex is null)
+            AddLog(message);
+        else
+            AddLog(message, ex);
+    }
+
     // ==========================================
     // SETTINGS STORAGE
     // ==========================================
@@ -2023,9 +1854,6 @@ public partial class MainWindow : Window
         ValidateTopic(topic);
 
         _settings.SaveTopic(topic);
-
-        // Prevent using a client cached for the previous topic.
-        _ntfy = null;
 
         ClearEnteredTopic();
         RefreshTopicState();
@@ -2054,16 +1882,6 @@ public partial class MainWindow : Window
         return topic;
     }
 
-    private NtfyClient GetNtfyClient()
-    {
-        if (_ntfy is not null)
-            return _ntfy;
-
-        _ntfy = new NtfyClient(RequireTopic(), _httpClient);
-
-        return _ntfy;
-    }
-
     private static void ValidateTopic(string topic)
     {
         string? error = NtfyTopic.Validate(topic);
@@ -2078,7 +1896,7 @@ public partial class MainWindow : Window
 
     private void StopForwarding(string reason)
     {
-        _pollTimer.Stop();
+        _outlookToasts.Stop();
 
         _isRunning = false;
 
@@ -2141,26 +1959,8 @@ public partial class MainWindow : Window
                 ? System.Windows.Media.Color.FromRgb(0xEC, 0xFD, 0xF3)
                 : System.Windows.Media.Color.FromRgb(0xF1, 0xF5, 0xF9));
 
-        if (active)
-        {
-            var pulse = new System.Windows.Media.Animation.DoubleAnimation
-            {
-                From = 1.0,
-                To = 0.3,
-                Duration = TimeSpan.FromSeconds(0.9),
-                AutoReverse = true,
-                RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever
-            };
-            StateDot.BeginAnimation(System.Windows.UIElement.OpacityProperty, pulse);
-        }
-        else
-        {
-            StateDot.BeginAnimation(System.Windows.UIElement.OpacityProperty, null);
-            StateDot.Opacity = 1.0;
-        }
-
         // Stop sending wins over the sources: nothing reaches the phone while it is on.
-        if (_sendingGate.IsHeld(SendingHold.StoppedByUser))
+        if (!_sendingGate.IsOpen)
         {
             StateBadge.Text = "SENDING STOPPED";
             StatePill.ToolTip = "Nothing is sent to ntfy. Press Resume sending to continue.";
@@ -2172,9 +1972,6 @@ public partial class MainWindow : Window
                 System.Windows.Media.Color.FromRgb(0xEF, 0x44, 0x44));
             StatePill.Background = new System.Windows.Media.SolidColorBrush(
                 System.Windows.Media.Color.FromRgb(0xFE, 0xF2, 0xF2));
-
-            StateDot.BeginAnimation(System.Windows.UIElement.OpacityProperty, null);
-            StateDot.Opacity = 1.0;
         }
     }
 
@@ -2566,10 +2363,10 @@ public partial class MainWindow : Window
                     : _settings.HasStoredCategoryTopic(category) ? "unreadable, main" : "main"))),
             "  Last active before this start: " + lastActive,
             "  ntfy request timeout: " + _httpClient.Timeout.TotalSeconds + " s",
-            "  Sending: " + (_sendingGate.IsHeld(SendingHold.StoppedByUser)
+            "  Sending: " + (!_sendingGate.IsOpen
                 ? "stopped by the user"
-                : _sendingGate.IsHeld(SendingHold.LaunchQuestion)
-                    ? "waiting for the launch question"
+                : _launchQuestionPending
+                    ? "on; old notifications wait for the launch question"
                     : "on")
         });
 
@@ -2647,6 +2444,8 @@ public partial class MainWindow : Window
 
         _httpClient.Dispose();
         System.Windows.Application.Current.SessionEnding -= OnWindowsSessionEnding;
+        NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _startupCancellation.Dispose();
 
         base.OnClosed(e);

@@ -116,7 +116,11 @@ public partial class DeliveryQueueWindow : Window
         if (snapshot.Pending.Count == 0)
             return "Ready for new notifications";
 
-        DateTimeOffset next = snapshot.Pending.Min(item => item.NextAttemptUtc);
+        PendingDelivery[] sendable = snapshot.Pending.Where(item => !item.OnHold).ToArray();
+        if (sendable.Length == 0)
+            return "Waiting for your answer about the old notifications · new ones are sent right away";
+
+        DateTimeOffset next = sendable.Min(item => item.NextAttemptUtc);
         return next > now ? $"Next scheduled attempt · {FormatTimestamp(next)}" : "Ready to send";
     }
 
@@ -205,7 +209,7 @@ public partial class DeliveryQueueWindow : Window
                 : item.NextAttemptUtc;
             string nextAttempt = "—";
             if (!active)
-                nextAttempt = snapshot.SendingHeld ? "On hold" : next <= now ? "Ready" : FormatTimestamp(next);
+                nextAttempt = snapshot.SendingHeld || item.OnHold ? "On hold" : next <= now ? "Ready" : FormatTimestamp(next);
 
             string state = item.LastError.Length == 0 ? "Queued" : item.LastError;
             if (active)
@@ -214,7 +218,8 @@ public partial class DeliveryQueueWindow : Window
             return new PendingRow(
                 item.Id, FormatSource(item.Source), FormatTimestamp(item.QueuedAtUtc), item.FailedAttempts,
                 nextAttempt, state,
-                !active && !snapshot.SendingHeld && item.FailedAttempts > 0 && item.NextAttemptUtc > now);
+                !active && !snapshot.SendingHeld && !item.OnHold &&
+                (snapshot.CanRetryTransport || (item.FailedAttempts > 0 && item.NextAttemptUtc > now)));
         }
     }
 

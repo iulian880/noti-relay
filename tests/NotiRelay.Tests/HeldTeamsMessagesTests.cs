@@ -198,4 +198,16 @@ public class HeldTeamsMessagesTests
 
         Assert.False(stopped.IsFromBefore(Launch.AddDays(-1)));
     }
+
+    [Fact]
+    public void AfterSleep_RecentMessagesAreNews_AndOlderOnesAreAskedAbout()
+    {
+        HeldTeamsMessages held = Started();
+        DateTimeOffset woke = Launch.AddHours(8);
+
+        held.MoveCutoff(woke - MissedMessages.StillNews);
+
+        Assert.False(held.IsFromBefore(woke.AddMinutes(-10)));
+        Assert.True(held.IsFromBefore(woke.AddHours(-2)));
+    }
 }

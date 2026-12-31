@@ -43,9 +43,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
+          # Not compressed: a compressed exe is unpacked into memory and stays there.
           dotnet publish src -c Release -r win-x64 --self-contained true `
             -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-            -p:EnableCompressionInSingleFile=true -o publish
+            -o publish
           Move-Item publish/NotiRelay.exe "NotiRelay-$env:VERSION.exe"
 
       - uses: actions/upload-artifact@v5
