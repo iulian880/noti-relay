@@ -12,8 +12,9 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet run --project tools/Preview -c Release -- recovery.png
+      - run: dotnet run --project tools/Preview -c Release -- recovery-dark.png dark
       - uses: actions/upload-artifact@v5
         with:
           name: recovery-preview
-          path: recovery.png
+          path: recovery*.png
           if-no-files-found: error
