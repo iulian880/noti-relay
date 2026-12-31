@@ -9,7 +9,7 @@ namespace NotiRelay;
 /// meeting bodies or attendees (no Outlook security prompt), and releases every reference
 /// after each read so Outlook can close normally. "New Outlook" has no such interface.
 /// </summary>
-public sealed class OutlookCalendarReader
+internal sealed class OutlookCalendarReader : ICalendarSource
 {
     private const int OlFolderCalendar = 9;
     private const int OlAppointmentClass = 26;
@@ -19,11 +19,50 @@ public sealed class OutlookCalendarReader
     private const int OlFree = 0;
     private const int OlApptException = 3;
     private const int MaxItems = 2000;
+    private const int FingerprintRows = 20;
 
-    private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+    // Learning which slot a moved occurrence came from opens every exception of its series,
+    // so the answer is kept. Occurrence id and start → original start.
+    private readonly Dictionary<(string Id, DateTime Start), DateTime?> _originalStarts = [];
 
     /// <summary>Why the last read returned null.</summary>
     public string UnavailableReason { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// A value that changes when anything in the calendar does: the number of entries and the
+    /// most recently modified ones, read in a handful of calls. Reading the meetings themselves
+    /// takes over twenty calls for each one, all served by Outlook's own window thread.
+    /// </summary>
+    public string? ReadFingerprint()
+    {
+        object? application = GetRunningOutlook();
+
+        if (application is null)
+            return null;
+
+        var references = new List<object> { application };
+
+        try
+        {
+            object mapi = Track(references, ((dynamic)application).GetNamespace("MAPI"));
+            object folder = Track(references, ((dynamic)mapi).GetDefaultFolder(OlFolderCalendar));
+            object items = Track(references, ((dynamic)folder).Items);
+            object table = Track(references, ((dynamic)folder).GetTable());
+
+            ((dynamic)table).Sort("[LastModificationTime]", true);
+
+            var hash = new HashCode();
+            foreach (object? value in (Array)((dynamic)table).GetArray(FingerprintRows))
+                hash.Add(Convert.ToString(value, CultureInfo.InvariantCulture), StringComparer.Ordinal);
+
+            return $"{(int)((dynamic)items).Count}:{hash.ToHashCode()}";
+        }
+        finally
+        {
+            for (int i = references.Count - 1; i >= 0; i--)
+                Release(references[i]);
+        }
+    }
 
     /// <summary>Meetings overlapping [fromLocal, toLocal), or null when Outlook is not available.</summary>
     public IReadOnlyList<CalendarMeeting>? ReadMeetings(DateTime fromLocal, DateTime toLocal)
@@ -89,7 +128,7 @@ public sealed class OutlookCalendarReader
         }
     }
 
-    private static bool TryRead(object item, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out CalendarMeeting? meeting)
+    private bool TryRead(object item, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out CalendarMeeting? meeting)
     {
         meeting = null;
         dynamic appointment = item;
@@ -106,7 +145,7 @@ public sealed class OutlookCalendarReader
 
         // An occurrence moved away from its usual slot keeps the key of that slot.
         DateTime? originalStart = (int)appointment.RecurrenceState == OlApptException
-            ? TryOriginalStart(item, start)
+            ? OriginalStart(item, id, start)
             : null;
 
         string key = CalendarNotifications.OccurrenceKey(
@@ -126,6 +165,17 @@ public sealed class OutlookCalendarReader
             Free: (int)appointment.BusyStatus == OlFree);
 
         return true;
+    }
+
+    private DateTime? OriginalStart(object occurrence, string id, DateTime start)
+    {
+        if (!_originalStarts.TryGetValue((id, start), out DateTime? original))
+        {
+            original = TryOriginalStart(occurrence, start);
+            _originalStarts[(id, start)] = original;
+        }
+
+        return original;
     }
 
     // For an exception occurrence: find it among the series' exceptions to learn the slot

@@ -5,7 +5,7 @@ using System.Text;
 namespace NotiRelay;
 
 /// <summary>
-/// The debug log file written while the Debugging button is on. Each entry gets a date and
+/// The debug log file written while the Debug log switch is on. Each entry gets a date and
 /// milliseconds; the ntfy topic is masked before anything reaches the disk; at the size cap
 /// the file becomes <see cref="OldFileName"/> and a new one starts, so at most two files
 /// exist. Safe to call from any thread. Platform-neutral so it is unit-tested on any OS.

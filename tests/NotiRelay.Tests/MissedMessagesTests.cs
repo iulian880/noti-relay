@@ -155,7 +155,7 @@ public class MissedMessagesTests
         Assert.Equal("143 unsent notifications from before", prompt.Details);
         Assert.Equal("Yes, send them", prompt.YesText);
         Assert.Equal("No, start from now", prompt.NoText);
-        Assert.Contains("Nothing is sent until you answer", prompt.Note);
+        Assert.Contains("wait until you answer", prompt.Note);
     }
 
     [Fact]
@@ -176,7 +176,7 @@ public class MissedMessagesTests
         Assert.Equal("136 Teams messages · oldest from Mon 09:12", prompt.Details);
         Assert.Equal("Yes, send them", prompt.YesText);
         Assert.Equal("No, skip them", prompt.NoText);
-        Assert.Contains("Nothing is sent until you answer", prompt.Note);
+        Assert.Contains("wait until you answer", prompt.Note);
     }
 
     [Theory]

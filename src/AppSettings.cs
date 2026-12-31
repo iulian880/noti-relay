@@ -1,4 +1,4 @@
-﻿
+
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -27,15 +27,19 @@ public sealed class AppSettings
     // Local synchronized OneDrive folder containing Teams JSON messages.
     public string TeamsInboxPath { get; set; } = string.Empty;
 
-    // Explicit consent for forwarding Windows (Outlook) toasts. Persisted so it is
-    // given once by the user and never switched on by the app itself.
+    // The Teams switch. On unless the user turned it off; settings written before 1.6.0 have
+    // no value, and there a chosen folder always meant "on".
+    public bool TeamsEnabled { get; set; } = true;
+
+    // The Outlook switch, which is also the explicit consent for forwarding Windows (Outlook)
+    // toasts. Persisted so it is given once by the user and never switched on by the app itself.
     public bool OutlookForwardingConfirmed { get; set; }
 
     // Last moment NotiRelay was known to be running. On the next launch, Outlook
     // toasts newer than this count as missed while the app was closed.
     public DateTimeOffset? LastActiveUtc { get; set; }
 
-    // The Debugging button: kept on across restarts until the user turns it off.
+    // The debug log switch: kept on across restarts until the user turns it off.
     public bool DebugLoggingEnabled { get; set; }
 
     // Outlook calendar notifications: started by the user, remembered across restarts.
@@ -47,6 +51,10 @@ public sealed class AppSettings
 
     // Low-battery alerts: started by the user, remembered across restarts.
     public bool BatteryAlertsEnabled { get; set; }
+
+    // Light, dark, or the same as Windows.
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public ThemeChoice Theme { get; set; }
 
     /// <summary>Set when settings.json existed but could not be read.</summary>
     [JsonIgnore]
@@ -322,6 +330,9 @@ public sealed class AppSettings
         {
             writer.Write(json);
             writer.Flush();
+
+            // On the disk before it replaces the good file: otherwise a power cut can leave an
+            // empty settings.json, with no topic and every source off.
             stream.Flush(flushToDisk: true);
         }
 

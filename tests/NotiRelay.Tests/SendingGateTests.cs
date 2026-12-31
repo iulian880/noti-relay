@@ -4,74 +4,33 @@ using Xunit;
 public class SendingGateTests
 {
     [Fact]
-    public void NewGate_IsOpen()
-    {
-        Assert.True(new SendingGate().IsOpen);
-    }
-
-    [Fact]
-    public void Hold_ClosesUntilEveryReasonIsReleased()
+    public void Gate_StartsOpen_AndClosesUntilOpenedAgain()
     {
         var gate = new SendingGate();
+        Assert.True(gate.IsOpen);
 
-        gate.Hold(SendingHold.LaunchQuestion);
-        gate.Hold(SendingHold.StoppedByUser);
-        gate.Release(SendingHold.LaunchQuestion);
-
+        gate.Close();
+        gate.Close();
         Assert.False(gate.IsOpen);
-        Assert.True(gate.IsHeld(SendingHold.StoppedByUser));
-        Assert.False(gate.IsHeld(SendingHold.LaunchQuestion));
 
-        gate.Release(SendingHold.StoppedByUser);
-
+        gate.Open();
         Assert.True(gate.IsOpen);
     }
 
     [Fact]
-    public void HoldTwice_ReleaseOnce_Opens()
+    public async Task WaitUntilOpen_IgnoresAnEarlierOpen_AndWakesOnTheNext()
     {
         var gate = new SendingGate();
-
-        gate.Hold(SendingHold.StoppedByUser);
-        gate.Hold(SendingHold.StoppedByUser);
-        gate.Release(SendingHold.StoppedByUser);
-
-        Assert.True(gate.IsOpen);
-    }
-
-    [Fact]
-    public void ConcurrentHoldAndRelease_DoNotLoseReasons()
-    {
-        var gate = new SendingGate();
-        gate.Hold(SendingHold.StoppedByUser);
-
-        Parallel.For(0, 10_000, i =>
-        {
-            gate.Hold(SendingHold.LaunchQuestion);
-            gate.Release(SendingHold.LaunchQuestion);
-        });
-
-        Assert.True(gate.IsHeld(SendingHold.StoppedByUser));
-        Assert.False(gate.IsHeld(SendingHold.LaunchQuestion));
-    }
-
-    [Fact]
-    public async Task WaitUntilOpen_WakesWhenTheLastHoldIsReleased()
-    {
-        var gate = new SendingGate();
-        gate.Hold(SendingHold.LaunchQuestion);
-        gate.Hold(SendingHold.StoppedByUser);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        gate.Open();
+        gate.Close();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 
         Task wait = gate.WaitUntilOpenAsync(timeout.Token);
+        await Task.Delay(50);
         Assert.False(wait.IsCompleted);
 
-        gate.Release(SendingHold.LaunchQuestion);
-        Assert.False(wait.IsCompleted);
-
-        gate.Release(SendingHold.StoppedByUser);
+        gate.Open();
         await wait;
-        Assert.True(gate.IsOpen);
     }
 
     [Fact]

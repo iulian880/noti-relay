@@ -10,76 +10,50 @@ public sealed record PendingSnapshot(IReadOnlyList<string> Ids, DateTime? Oldest
     public static readonly PendingSnapshot Empty = new(Array.Empty<string>(), null);
 }
 
+/// <summary>
+/// Notifications waiting to be sent, saved encrypted after every change. Items left from the
+/// previous run start on hold until the user answers the launch question; they never delay
+/// notifications that arrive meanwhile.
+/// </summary>
 public sealed class DeliveryQueue
 {
     private const int MaxPendingItems = 500;
 
-    private readonly string _storagePath;
+    private readonly ProtectedFile _file;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly AsyncSignal _enqueued = new();
+    private readonly AsyncSignal _changed = new();
+    private readonly HashSet<string> _onHold;
 
     private List<QueuedNotification> _items;
 
     public string? RecoveryWarning { get; private set; }
 
-    public DeliveryQueue()
+    internal DeliveryQueue(string directory, IByteProtection protection)
     {
-        string directory = Path.Combine(
-            Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData),
-            "NotiRelay");
-
         Directory.CreateDirectory(directory);
 
-        _storagePath = Path.Combine(
-            directory,
-            "delivery-queue.dat");
-
+        _file = new ProtectedFile(Path.Combine(directory, "delivery-queue.dat"), protection);
         _items = LoadQueue();
+        _onHold = _items.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
     }
 
     private List<QueuedNotification> LoadQueue()
     {
-        if (!File.Exists(_storagePath))
-            return new List<QueuedNotification>();
+        if (!_file.Exists)
+            return [];
 
         try
         {
-            byte[] encrypted = File.ReadAllBytes(_storagePath);
-
-            byte[] decrypted = ProtectedData.Unprotect(
-                encrypted,
-                null,
-                DataProtectionScope.CurrentUser);
-
-            try
-            {
-                return JsonSerializer.Deserialize<List<QueuedNotification>>(
-                    decrypted) ?? new List<QueuedNotification>();
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(decrypted);
-            }
+            return _file.Read(plain => JsonSerializer.Deserialize<List<QueuedNotification>>(plain)) ?? [];
         }
-        catch (Exception ex) when (
-            ex is CryptographicException ||
-            ex is JsonException ||
-            ex is FormatException)
+        catch (Exception ex) when (ex is CryptographicException or JsonException or FormatException)
         {
-            string backupPath = _storagePath +
-                ".unreadable-" +
-                DateTime.UtcNow.ToString("yyyyMMddHHmmss");
-
-            File.Move(_storagePath, backupPath);
-
             RecoveryWarning =
                 "The previous delivery queue could not be read. " +
-                "The original file was preserved as " +
-                Path.GetFileName(backupPath) +
+                "The original file was preserved as " + _file.SetAside() +
                 ". Pending notifications were not recovered.";
 
-            return new List<QueuedNotification>();
+            return [];
         }
     }
 
@@ -100,21 +74,20 @@ public sealed class DeliveryQueue
         if (string.IsNullOrWhiteSpace(topic))
             throw new ArgumentException("Topic cannot be empty.");
 
-        await _gate.WaitAsync();
-
-        try
+        bool added = await ChangeAsync(items =>
         {
-            if (_items.Any(item => item.Id == id))
-                return false;
+            if (items.Any(item => item.Id == id))
+                return null;
 
-            if (_items.Count >= MaxPendingItems)
+            if (items.Count >= MaxPendingItems)
             {
                 throw new InvalidOperationException(
                     "Delivery queue is full. Pending notifications were not discarded.");
             }
 
             DateTime now = DateTime.UtcNow;
-            var item = new QueuedNotification
+
+            return [.. items, new QueuedNotification
             {
                 Id = id,
                 Message = message,
@@ -123,49 +96,40 @@ public sealed class DeliveryQueue
                 Topic = topic,
                 CreatedAtUtc = now,
                 NextAttemptUtc = now,
-                Origin = origin,
-                Attempts = 0
-            };
+                Origin = origin
+            }];
+        }).ConfigureAwait(false);
 
-            _items.Add(item);
+        if (added)
+            _changed.Set();
 
-            try
-            {
-                await SaveQueueLockedAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                _items.Remove(item);
-                throw;
-            }
-        }
-        finally
-        {
-            _gate.Release();
-        }
-
-        _enqueued.Set();
-        return true;
+        return added;
     }
 
-    internal Task WaitForEnqueueAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
-        _enqueued.WaitAsync(timeout, cancellationToken);
+    /// <summary>Waits until something new may be due: added, released or rescheduled.</summary>
+    internal Task WaitForChangeAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        _changed.WaitAsync(timeout, cancellationToken);
 
-    internal async Task<(QueuedNotification? Item, DateTime? NextRetryUtc)> GetNextAttemptAsync(
+    /// <summary>
+    /// Notifications that can be sent now, oldest first, or when the next one will be due.
+    /// Items on hold are left out.
+    /// </summary>
+    internal async Task<(IReadOnlyList<QueuedNotification> Due, DateTime? NextRetryUtc)> GetDueAsync(
         CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         try
         {
             DateTime now = DateTime.UtcNow;
-
-            QueuedNotification? due = _items
+            var sendable = _items.Where(item => !_onHold.Contains(item.Id)).ToList();
+            var due = sendable
                 .Where(item => item.NextAttemptUtc <= now)
-                .MinBy(item => item.CreatedAtUtc);
+                .OrderBy(item => item.CreatedAtUtc)
+                .ToList();
 
-            DateTime? nextRetryUtc = due is null && _items.Count > 0
-                ? _items.Min(item => item.NextAttemptUtc)
+            DateTime? nextRetryUtc = due.Count == 0 && sendable.Count > 0
+                ? sendable.Min(item => item.NextAttemptUtc)
                 : null;
 
             return (due, nextRetryUtc);
@@ -176,88 +140,33 @@ public sealed class DeliveryQueue
         }
     }
 
-    public async Task MarkSentAsync(string id)
+    public Task MarkSentAsync(string id) => RemoveAsync([id]);
+
+    /// <summary>ntfy refused this item: it is tried again later, without holding back the others.</summary>
+    public Task MarkFailedAsync(string id, string error) => ChangeAsync(items =>
     {
-        await _gate.WaitAsync();
+        int index = items.FindIndex(item => item.Id == id);
 
-        try
+        if (index < 0)
+            return null;
+
+        int attempts = items[index].Attempts + 1;
+
+        string safeError = string.IsNullOrWhiteSpace(error)
+            ? "Delivery failed."
+            : error[..Math.Min(error.Length, 200)];
+
+        return Replace(items, index, items[index] with
         {
-            int index = _items.FindIndex(item => item.Id == id);
-
-            if (index < 0)
-                return;
-
-            var removed = _items[index];
-
-            _items.RemoveAt(index);
-
-            try
-            {
-                await SaveQueueLockedAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                _items.Insert(index, removed);
-                throw;
-            }
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    public async Task MarkFailedAsync(string id, string error)
-    {
-        await _gate.WaitAsync();
-
-        try
-        {
-            int index = _items.FindIndex(item => item.Id == id);
-
-            if (index < 0)
-                return;
-
-            var previous = _items[index];
-
-            int attempts = previous.Attempts + 1;
-
-            double delaySeconds = Math.Min(
-                300,
-                5 * Math.Pow(2, attempts - 1));
-
-            string safeError = string.IsNullOrWhiteSpace(error)
-                ? "Delivery failed."
-                : error[..Math.Min(error.Length, 200)];
-
-            var updated = previous with
-            {
-                Attempts = attempts,
-                NextAttemptUtc = DateTime.UtcNow.AddSeconds(delaySeconds),
-                LastError = safeError
-            };
-
-            _items[index] = updated;
-
-            try
-            {
-                await SaveQueueLockedAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                _items[index] = previous;
-                throw;
-            }
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
+            Attempts = attempts,
+            NextAttemptUtc = DateTime.UtcNow.AddSeconds(Math.Min(300, 5 * Math.Pow(2, attempts - 1))),
+            LastError = safeError
+        });
+    });
 
     public async Task<int> GetPendingCountAsync()
     {
-        await _gate.WaitAsync();
+        await _gate.WaitAsync().ConfigureAwait(false);
 
         try
         {
@@ -271,11 +180,14 @@ public sealed class DeliveryQueue
 
     internal async Task<IReadOnlyList<PendingDelivery>> GetPendingDeliveriesAsync(CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         try
         {
-            return _items.OrderBy(item => item.CreatedAtUtc).Select(DeliveryActivity.Pending).ToArray();
+            return _items
+                .OrderBy(item => item.CreatedAtUtc)
+                .Select(item => DeliveryActivity.Pending(item, _onHold.Contains(item.Id)))
+                .ToArray();
         }
         finally
         {
@@ -285,40 +197,25 @@ public sealed class DeliveryQueue
 
     internal async Task<bool> ScheduleRetryEarlierAsync(string id, CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken);
-
-        try
+        bool scheduled = await ChangeAsync(items =>
         {
-            int index = _items.FindIndex(item => item.Id == id);
+            int index = items.FindIndex(item => item.Id == id);
             DateTime now = DateTime.UtcNow;
-            if (index < 0 || _items[index].Attempts == 0 || _items[index].NextAttemptUtc <= now)
-                return false;
 
-            QueuedNotification previous = _items[index];
-            _items[index] = previous with { NextAttemptUtc = now };
+            return index < 0 || items[index].Attempts == 0 || items[index].NextAttemptUtc <= now
+                ? null
+                : Replace(items, index, items[index] with { NextAttemptUtc = now });
+        }, cancellationToken).ConfigureAwait(false);
 
-            try
-            {
-                await SaveQueueLockedAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                _items[index] = previous;
-                throw;
-            }
-        }
-        finally
-        {
-            _gate.Release();
-        }
+        if (scheduled)
+            _changed.Set();
 
-        _enqueued.Set();
-        return true;
+        return scheduled;
     }
 
     public async Task<PendingSnapshot> GetPendingSnapshotAsync()
     {
-        await _gate.WaitAsync();
+        await _gate.WaitAsync().ConfigureAwait(false);
 
         try
         {
@@ -335,79 +232,73 @@ public sealed class DeliveryQueue
         }
     }
 
-    /// <summary>Removes the listed items that are still queued; returns how many were removed.</summary>
-    public async Task<int> RemoveAsync(IReadOnlyCollection<string> ids)
+    /// <summary>The user chose to send what was left from the previous run.</summary>
+    public async Task ReleaseHeldAsync()
     {
-        if (ids.Count == 0)
-            return 0;
-
-        var wanted = new HashSet<string>(ids, StringComparer.Ordinal);
-
-        await _gate.WaitAsync();
+        await _gate.WaitAsync().ConfigureAwait(false);
 
         try
         {
-            List<QueuedNotification> previous = _items;
-            List<QueuedNotification> kept = _items
-                .Where(item => !wanted.Contains(item.Id))
-                .ToList();
-
-            int removed = previous.Count - kept.Count;
-
-            if (removed == 0)
-                return 0;
-
-            _items = kept;
-
-            try
-            {
-                await SaveQueueLockedAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                _items = previous;
-                throw;
-            }
-
-            return removed;
+            _onHold.Clear();
         }
         finally
         {
             _gate.Release();
         }
+
+        _changed.Set();
     }
 
-    // Keep the queue gate until the durable write or rollback finishes. Serialization,
-    // DPAPI and file replacement can all block, including for callers on the WPF dispatcher.
-    private Task SaveQueueLockedAsync() => Task.Run(SaveQueueLocked);
-
-    private void SaveQueueLocked()
+    /// <summary>Removes the listed items that are still queued; returns how many were removed.</summary>
+    public async Task<int> RemoveAsync(IReadOnlyCollection<string> ids)
     {
-        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(_items);
+        var wanted = new HashSet<string>(ids, StringComparer.Ordinal);
+        int removed = 0;
 
-        byte[] encrypted = ProtectedData.Protect(
-            plain,
-            null,
-            DataProtectionScope.CurrentUser);
+        await ChangeAsync(items =>
+        {
+            var kept = items.Where(item => !wanted.Contains(item.Id)).ToList();
+            removed = items.Count - kept.Count;
+            return removed == 0 ? null : kept;
+        }).ConfigureAwait(false);
 
-        string temporaryPath = _storagePath + ".tmp";
+        return removed;
+    }
+
+    private static List<QueuedNotification> Replace(
+        List<QueuedNotification> items, int index, QueuedNotification item)
+    {
+        var updated = new List<QueuedNotification>(items) { [index] = item };
+        return updated;
+    }
+
+    /// <summary>
+    /// Saves the list returned by <paramref name="change"/> and only then makes it current, so a
+    /// failed write changes nothing. Null means there is nothing to change. Runs off the calling
+    /// thread: encryption and file replacement can block, and callers include the window.
+    /// </summary>
+    private async Task<bool> ChangeAsync(
+        Func<List<QueuedNotification>, List<QueuedNotification>?> change,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         try
         {
-            File.WriteAllBytes(temporaryPath, encrypted);
+            if (change(_items) is not { } updated)
+                return false;
 
-            File.Move(
-                temporaryPath,
-                _storagePath,
-                overwrite: true);
+            await Task.Run(
+                () => _file.Write(JsonSerializer.SerializeToUtf8Bytes(updated)),
+                CancellationToken.None).ConfigureAwait(false);
+
+            _items = updated;
+            _onHold.IntersectWith(updated.Select(item => item.Id));
+            return true;
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(plain);
-            CryptographicOperations.ZeroMemory(encrypted);
-
-            if (File.Exists(temporaryPath))
-                File.Delete(temporaryPath);
+            _gate.Release();
         }
     }
 }

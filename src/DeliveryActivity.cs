@@ -28,7 +28,8 @@ internal sealed record PendingDelivery(
     DateTimeOffset QueuedAtUtc,
     DateTimeOffset NextAttemptUtc,
     int FailedAttempts,
-    string LastError);
+    string LastError,
+    bool OnHold = false);
 
 internal sealed record DeliveryMeasurement(
     NotificationCategory? Source,
@@ -46,13 +47,15 @@ internal sealed record DeliveryActivitySnapshot(
     bool SavingConfirmation,
     bool SendingHeld,
     DateTimeOffset? TransportReadyAtUtc,
-    string? TransportDelayReason);
+    string? TransportDelayReason,
+    bool CanRetryTransport = false);
 
 internal static class DeliveryActivity
 {
-    public static PendingDelivery Pending(QueuedNotification item) =>
+    public static PendingDelivery Pending(QueuedNotification item, bool onHold = false) =>
         new(item.Id ?? string.Empty, SourceOf(item), AsUtc(item.CreatedAtUtc), AsUtc(item.NextAttemptUtc),
-            item.Attempts, DebugLogFile.Redact(item.LastError ?? string.Empty, item.Topic));
+            item.Attempts, DebugLogFile.Redact(item.LastError ?? string.Empty, item.Topic),
+            onHold);
 
     public static DeliveryMeasurement Measure(
         QueuedNotification item,

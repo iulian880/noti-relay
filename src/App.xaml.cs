@@ -1,5 +1,7 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 
 namespace NotiRelay;
 
@@ -10,6 +12,10 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // A small, mostly hidden window: drawing it without the graphics card saves over 50 MB
+        // and does not depend on the graphics driver.
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+
         try
         {
             string directory = Path.Combine(
@@ -38,8 +44,22 @@ public partial class App : System.Windows.Application
             return;
         }
 
-        StartupUri = new Uri("MainWindow.xaml", UriKind.Relative);
         base.OnStartup(e);
+
+        // The theme first, so the window is never drawn in the wrong colours.
+        AppSettings settings = AppSettings.Load();
+        Appearance.Choose(settings.Theme);
+
+        // Closing the window keeps the app in the tray; only Quit ends it.
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        var window = new MainWindow(settings);
+        MainWindow = window;
+
+        // Started with Windows: straight to the tray, without drawing a window nobody sees.
+        if (!e.Args.Contains(StartupManager.AutostartArgument))
+            window.Show();
+
+        window.Start();
     }
 
     protected override void OnExit(ExitEventArgs e)

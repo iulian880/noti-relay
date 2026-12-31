@@ -3,10 +3,10 @@ using System.Windows;
 namespace NotiRelay;
 
 /// <summary>
-/// Warning prompt about notifications that would be sent: asked at launch when old ones are
-/// waiting, and by Resume sending. Shown on top of other windows and without an owner, so it
-/// is visible even when the app starts in the tray. Closing it (X or Esc) counts as No.
-/// Nothing is sent while it is open.
+/// Asks about notifications that would be sent: at launch when old ones are waiting, and by
+/// Resume sending. Shown on top of other windows and without an owner, so it is visible even
+/// when the app starts in the tray. Closing it (Alt+F4 or Esc) counts as No.
+/// The notifications it asks about wait while it is open; new ones are sent.
 /// </summary>
 public partial class MissedMessagesDialog : Window
 {
@@ -15,12 +15,15 @@ public partial class MissedMessagesDialog : Window
         InitializeComponent();
 
         Title = "NotiRelay · " + prompt.Title;
-        HeadingText.Text = prompt.Title;
         QuestionText.Text = prompt.Question;
         DetailsText.Text = prompt.Details;
         NoteText.Text = prompt.Note;
         YesButton.Content = prompt.YesText;
         NoButton.Content = prompt.NoText;
+
+        // Any empty part drags it.
+        WindowFrame.Apply(this, titleHeight: 28);
+        MouseLeftButtonDown += (_, _) => DragMove();
 
         Loaded += (_, _) => Activate();
     }

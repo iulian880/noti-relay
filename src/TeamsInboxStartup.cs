@@ -9,19 +9,25 @@ internal sealed record TeamsInboxStartupResult(
 
 internal static class TeamsInboxStartup
 {
+    /// <summary>Message files stay in the inbox this long.</summary>
+    public static readonly TimeSpan KeepFor = TimeSpan.FromHours(48);
+
+    /// <param name="paths">The files to look at; all message files in the inbox when null.</param>
     public static TeamsInboxStartupResult Scan(
         string inboxPath,
         DateTimeOffset launchTime,
         bool collectRecentMessages,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyList<string>? paths = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        DateTimeOffset cutoff = launchTime - TimeSpan.FromHours(48);
+        DateTimeOffset cutoff = launchTime - KeepFor;
         var recentMessages = new List<(string, TeamsInboxMessage, DateTimeOffset)>();
         int removedFiles = 0;
         int unavailableFiles = 0;
 
-        foreach (string path in Directory.EnumerateFiles(inboxPath, "*.json", SearchOption.TopDirectoryOnly))
+        foreach (string path in paths ??
+                     Directory.EnumerateFiles(inboxPath, "*.json", SearchOption.TopDirectoryOnly))
         {
             cancellationToken.ThrowIfCancellationRequested();
 

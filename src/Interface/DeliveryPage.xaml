@@ -1,0 +1,104 @@
+<UserControl x:Class="NotiRelay.DeliveryPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:NotiRelay">
+    <UserControl.Resources>
+        <Style x:Key="Timing" TargetType="TextBlock">
+            <Setter Property="Width" Value="92"/>
+            <Setter Property="TextAlignment" Value="Right"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="TimingHeader" TargetType="TextBlock" BasedOn="{StaticResource Timing}">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+        </Style>
+        <Style x:Key="Row" TargetType="ListBoxItem" BasedOn="{StaticResource ListRow}">
+            <Setter Property="Padding" Value="10,9"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding Title}"/>
+            <Setter Property="AutomationProperties.HelpText" Value="{Binding Summary}"/>
+        </Style>
+        <Style x:Key="Empty" TargetType="TextBlock" BasedOn="{StaticResource Secondary}">
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="TextAlignment" Value="Center"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+            <Setter Property="Visibility" Value="Collapsed"/>
+        </Style>
+    </UserControl.Resources>
+
+    <DockPanel>
+        <DockPanel DockPanel.Dock="Top" Margin="2,0,0,14">
+            <Button x:Name="TryNowButton" DockPanel.Dock="Right" Style="{StaticResource Small}" Content="Try now"
+                    Margin="16,0,0,0" VerticalAlignment="Top" Visibility="Collapsed" Click="TryNow_Click"/>
+            <TextBlock x:Name="StateText" Style="{StaticResource Secondary}" VerticalAlignment="Center"
+                       AutomationProperties.LiveSetting="Polite"/>
+        </DockPanel>
+
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+            <StackPanel x:Name="TimingHeaders" DockPanel.Dock="Right" Orientation="Horizontal" Margin="0,0,18,0"
+                        VerticalAlignment="Bottom" Visibility="Collapsed">
+                <TextBlock Text="Before this PC" Style="{StaticResource TimingHeader}"/>
+                <TextBlock Text="On this PC" Style="{StaticResource TimingHeader}"/>
+                <TextBlock Text="To ntfy" Style="{StaticResource TimingHeader}"/>
+            </StackPanel>
+            <local:SegmentedControl x:Name="Views" AutomationProperties.Name="Waiting or sent">
+                <ListBoxItem Content="Waiting"/>
+                <ListBoxItem Content="Sent"/>
+            </local:SegmentedControl>
+        </DockPanel>
+
+        <Border Style="{StaticResource Group}" Padding="1">
+            <Grid>
+                <ListBox x:Name="WaitingList" Style="{StaticResource PlainList}" Padding="6"
+                         ItemContainerStyle="{StaticResource Row}" AutomationProperties.Name="Waiting notifications"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <DockPanel>
+                                <ContentControl Style="{StaticResource SourceTile}" Content="{Binding Category}"
+                                                Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                <Button x:Name="retry" DockPanel.Dock="Right" Style="{StaticResource Small}" Content="Try now"
+                                        Margin="12,0,0,0" VerticalAlignment="Center" Tag="{Binding Id}" Click="Retry_Click"
+                                        AutomationProperties.Name="Try to send this one now"/>
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding Status}" VerticalAlignment="Center"
+                                           Margin="12,0,0,0" FontSize="12.5" Foreground="{DynamicResource MutedBrush}"/>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Title}" Style="{StaticResource RowTitle}"/>
+                                    <TextBlock Text="{Binding Detail}" Style="{StaticResource Secondary}"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <DataTemplate.Triggers>
+                                <DataTrigger Binding="{Binding CanRetry}" Value="False">
+                                    <Setter TargetName="retry" Property="Visibility" Value="Collapsed"/>
+                                </DataTrigger>
+                            </DataTemplate.Triggers>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+
+                <ListBox x:Name="SentList" Style="{StaticResource PlainList}" Padding="6" Visibility="Collapsed"
+                         ItemContainerStyle="{StaticResource Row}" AutomationProperties.Name="Sent notifications"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <DockPanel Background="Transparent" ToolTip="{Binding Summary}">
+                                <ContentControl Style="{StaticResource SourceTile}" Content="{Binding Category}"
+                                                Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding ToNtfy}" Style="{StaticResource Timing}"/>
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding OnPc}" Style="{StaticResource Timing}"/>
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding BeforePc}" Style="{StaticResource Timing}"/>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Title}" Style="{StaticResource RowTitle}"/>
+                                    <TextBlock Text="{Binding SentAt}" Style="{StaticResource Secondary}"/>
+                                </StackPanel>
+                            </DockPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+
+                <TextBlock x:Name="WaitingEmpty" Style="{StaticResource Empty}" Text="Nothing is waiting"/>
+                <TextBlock x:Name="SentEmpty" Style="{StaticResource Empty}" Text="Nothing sent since NotiRelay started"/>
+            </Grid>
+        </Border>
+    </DockPanel>
+</UserControl>

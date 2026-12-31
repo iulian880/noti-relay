@@ -22,11 +22,24 @@
     <Compile Include="../../src/SendingGate.cs" Link="Linked/SendingGate.cs" />
     <Compile Include="../../src/AsyncSignal.cs" Link="Linked/AsyncSignal.cs" />
     <Compile Include="../../src/DeliveryThrottle.cs" Link="Linked/DeliveryThrottle.cs" />
+    <Compile Include="../../src/TeamsInboxWatcher.cs" Link="Linked/TeamsInboxWatcher.cs" />
+    <Compile Include="../../src/ProcessedMessages.cs" Link="Linked/ProcessedMessages.cs" />
+    <Compile Include="../../src/ProtectedFile.cs" Link="Linked/ProtectedFile.cs" />
+    <Compile Include="../../src/DebugTrace.cs" Link="Linked/DebugTrace.cs" />
+    <Compile Include="../../src/DeliveryQueue.cs" Link="Linked/DeliveryQueue.cs" />
+    <Compile Include="../../src/DeliveryBatch.cs" Link="Linked/DeliveryBatch.cs" />
+    <Compile Include="../../src/DeliveryWorker.cs" Link="Linked/DeliveryWorker.cs" />
     <Compile Include="../../src/DeliveryActivity.cs" Link="Linked/DeliveryActivity.cs" />
     <Compile Include="../../src/CalendarNotifications.cs" Link="Linked/CalendarNotifications.cs" />
+    <Compile Include="../../src/CalendarWatcher.cs" Link="Linked/CalendarWatcher.cs" />
     <Compile Include="../../src/CalendarState.cs" Link="Linked/CalendarState.cs" />
     <Compile Include="../../src/NotificationTopics.cs" Link="Linked/NotificationTopics.cs" />
     <Compile Include="../../src/BatteryAlerts.cs" Link="Linked/BatteryAlerts.cs" />
+    <Compile Include="../../src/DeliveryText.cs" Link="Linked/DeliveryText.cs" />
+    <Compile Include="../../src/RelayState.cs" Link="Linked/RelayState.cs" />
+    <!-- The colours of both themes, for the contrast check. -->
+    <None Include="../../src/Interface/Themes/Light.xaml" Link="Themes/Light.xaml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../src/Interface/Themes/Dark.xaml" Link="Themes/Dark.xaml" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

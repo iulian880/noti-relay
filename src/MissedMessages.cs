@@ -123,9 +123,8 @@ public static class MissedMessages
         Title: "Unsent notifications",
         Question: Question,
         Details: details,
-        Note: "Nothing is sent until you answer. No deletes these for good, along with " +
-              "older Teams messages OneDrive is still syncing; new messages are relayed " +
-              "from now on either way.",
+        Note: "These wait until you answer; new messages are already being sent. No deletes " +
+              "these for good, along with older Teams messages OneDrive is still syncing.",
         YesText: "Yes, send them",
         NoText: "No, start from now");
 
@@ -146,16 +145,24 @@ public static class MissedMessages
         Question: "Do you want me to send these older Teams messages?",
         Details: details,
         Note: "They were written before Teams monitoring started or while the PC slept, and " +
-              "reached the inbox folder only now. Nothing is sent until you answer. " +
-              "No skips them for good; new messages are relayed either way.",
+              "reached the inbox folder only now. They wait until you answer; new messages are " +
+              "sent either way. No skips them for good.",
         YesText: "Yes, send them",
         NoText: "No, skip them");
+
+    /// <summary>
+    /// After the PC wakes up, Teams messages written this recently are sent without asking.
+    /// </summary>
+    public static readonly TimeSpan StillNews = TimeSpan.FromMinutes(30);
 
     // A long gap between inbox checks means the PC slept.
     private static readonly TimeSpan SleepGap = TimeSpan.FromMinutes(2);
 
     public static bool SleptBetween(DateTimeOffset beforeUtc, DateTimeOffset afterUtc) =>
         afterUtc - beforeUtc >= SleepGap;
+
+    /// <summary>Made by <see cref="Title"/>, so its text already says when it was written.</summary>
+    public static bool IsMissedTitle(string title) => title.StartsWith(TitlePrefix, StringComparison.Ordinal);
 
     public static string Title(string title)
     {

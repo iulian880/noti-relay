@@ -1,0 +1,46 @@
+<Window x:Class="NotiRelay.MissedMessagesDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NotiRelay"
+        Icon="/NotiRelay;component/Assets/NotiRelay.ico"
+        Width="420"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen"
+        Topmost="True"
+        ShowInTaskbar="True"
+        Background="{DynamicResource CardBrush}"
+        Foreground="{DynamicResource InkBrush}"
+        FontFamily="{StaticResource TextFont}"
+        FontSize="13"
+        TextOptions.TextFormattingMode="Ideal"
+        UseLayoutRounding="True">
+
+    <Grid Background="{DynamicResource CardBrush}">
+        <StackPanel Margin="28,28,28,24">
+            <Image Source="/NotiRelay;component/Assets/NotiRelay-128.png" Width="56" Height="56" HorizontalAlignment="Center"
+                   RenderOptions.BitmapScalingMode="HighQuality"/>
+
+            <TextBlock x:Name="QuestionText" Margin="0,16,0,0" FontFamily="{StaticResource TitleFont}" FontSize="17"
+                       FontWeight="SemiBold" LineHeight="23" TextAlignment="Center" TextWrapping="Wrap"
+                       AutomationProperties.HeadingLevel="Level1"/>
+
+            <TextBlock x:Name="DetailsText" Margin="0,10,0,0" LineHeight="19" TextAlignment="Center" TextWrapping="Wrap"/>
+
+            <TextBlock x:Name="NoteText" Style="{StaticResource Secondary}" Margin="0,10,0,0" TextAlignment="Center"/>
+
+            <!-- The app's own alert layout: two equal choices, the usual one on the right. Neither is
+                 the default button, so a stray Enter cannot answer. -->
+            <Grid Margin="0,24,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Button x:Name="NoButton" MinHeight="36" IsCancel="True" Click="No_Click"/>
+                <Button x:Name="YesButton" Grid.Column="2" Style="{StaticResource Primary}" MinHeight="36"
+                        Click="Yes_Click"/>
+            </Grid>
+        </StackPanel>
+    </Grid>
+</Window>
