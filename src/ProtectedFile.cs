@@ -12,7 +12,7 @@ internal interface IByteProtection
 
 /// <summary>
 /// A small encrypted file that is always replaced whole: written to a temporary file first and
-/// then swapped in, so a crash never leaves half a file behind.
+/// then swapped in, so a crash or a power cut never leaves half a file behind.
 /// </summary>
 internal sealed class ProtectedFile(string path, IByteProtection protection)
 {
@@ -42,7 +42,12 @@ internal sealed class ProtectedFile(string path, IByteProtection protection)
 
         try
         {
-            File.WriteAllBytes(temporaryPath, protection.Protect(plain));
+            using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(protection.Protect(plain));
+                stream.Flush(flushToDisk: true);
+            }
+
             File.Move(temporaryPath, Path, overwrite: true);
         }
         finally

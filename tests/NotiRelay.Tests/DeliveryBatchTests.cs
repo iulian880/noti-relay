@@ -53,6 +53,16 @@ public class DeliveryBatchTests
     }
 
     [Fact]
+    public void Compose_KeepsTheTime_OfTextThatStartsWithABracket()
+    {
+        string time = T0.ToLocalTime().ToString("HH:mm");
+
+        var (_, body, _) = DeliveryBatch.Compose([Item(0, text: "[Image]"), Item(0, "OUTLOOK", "[EXTERNAL] Offer")]);
+
+        Assert.Equal($"{time} Ana: [Image]\n{time} OUTLOOK: [EXTERNAL] Offer", body);
+    }
+
+    [Fact]
     public void Compose_LeavesASingleNotificationUnchanged()
     {
         Assert.Equal(("Ana", "hello", "high"), DeliveryBatch.Compose([Item(0)]));

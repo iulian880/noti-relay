@@ -33,6 +33,13 @@ public partial class MainWindow
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => RestoreFromTray();
+
+        // Nothing refreshes the state while the window is closed, so it is read when someone looks.
+        _trayIcon.MouseMove += (_, _) =>
+        {
+            if (!IsVisible)
+                _ = RefreshDeliveryAsync();
+        };
     }
 
     private static System.Drawing.Icon LoadTrayImage()

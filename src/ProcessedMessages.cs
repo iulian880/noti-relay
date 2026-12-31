@@ -17,6 +17,7 @@ internal sealed class ProcessedMessages
 
     // Message key → when it was handled (Unix seconds).
     private Dictionary<string, long> _handled;
+    private bool _unsaved;
 
     public ProcessedMessages(string directory, IByteProtection protection)
     {
@@ -30,7 +31,10 @@ internal sealed class ProcessedMessages
 
     public bool Contains(string key) => _handled.ContainsKey(key);
 
-    /// <summary>Records and saves. When the save fails nothing is recorded and the error is thrown.</summary>
+    /// <summary>
+    /// Records and saves. When the save fails the error is thrown, but the messages stay recorded:
+    /// they are already in the delivery queue, and forgetting them would send them again.
+    /// </summary>
     public void Add(IReadOnlyCollection<string> keys, DateTimeOffset now)
     {
         if (keys.All(_handled.ContainsKey))
@@ -48,8 +52,31 @@ internal sealed class ProcessedMessages
         foreach (string key in keys)
             updated[key] = now.ToUnixTimeSeconds();
 
-        _file.Write(JsonSerializer.SerializeToUtf8Bytes(updated));
         _handled = updated;
+        _unsaved = true;
+        Save();
+    }
+
+    /// <summary>Repeats a save that failed. False when it fails again.</summary>
+    public bool TrySave()
+    {
+        try
+        {
+            if (_unsaved)
+                Save();
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            DebugTrace.Detail("The list of handled Teams messages could not be saved", ex);
+            return false;
+        }
+    }
+
+    private void Save()
+    {
+        _file.Write(JsonSerializer.SerializeToUtf8Bytes(_handled));
+        _unsaved = false;
     }
 
     private Dictionary<string, long> Load()

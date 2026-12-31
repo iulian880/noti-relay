@@ -77,6 +77,23 @@ public class DeliveryThrottleTests
     }
 
     [Fact]
+    public void AnEarlierTry_EndsALongWait_ButNotTheUsualPace()
+    {
+        var throttle = new DeliveryThrottle();
+        throttle.RecordRateLimited(4, T0, TimeSpan.FromHours(6));
+
+        Assert.True(throttle.CanRetryEarlier(T0));
+        Assert.True(throttle.TryRetryEarlier(T0));
+        Assert.Equal(T0, throttle.NextSendUtc);
+
+        // Sent: the rest still go out at ntfy's pace.
+        throttle.RecordSent(T0);
+
+        Assert.False(throttle.TryRetryEarlier(T0));
+        Assert.Equal(T0.AddSeconds(5), throttle.NextSendUtc);
+    }
+
+    [Fact]
     public void SuccessResetsTheDoubling()
     {
         var throttle = new DeliveryThrottle();

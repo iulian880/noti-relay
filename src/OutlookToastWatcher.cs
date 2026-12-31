@@ -20,6 +20,7 @@ internal sealed class OutlookToastWatcher
     private static readonly TimeSpan LongestPause = TimeSpan.FromSeconds(10);
     private const int PausePerReadTime = 50;
     private const int MaxTextLength = 2500;
+    private const int MaxReadAttempts = 5;
 
     private readonly DeliveryQueue _queue;
     private readonly Func<string> _getTopic;
@@ -27,6 +28,9 @@ internal sealed class OutlookToastWatcher
     private readonly Action _onForwarded;
 
     private readonly HashSet<uint> _seen = [];
+
+    // Notifications Windows could not hand over yet → how many times it was tried.
+    private readonly Dictionary<uint, int> _failedReads = [];
     private UserNotificationListener? _listener;
     private CancellationTokenSource? _cancellation;
     private Task _loop = Task.CompletedTask;
@@ -71,16 +75,24 @@ internal sealed class OutlookToastWatcher
         var missed = new List<MissedOutlookToast>();
 
         _seen.Clear();
+        _failedReads.Clear();
         _lastError = null;
 
         foreach (UserNotification toast in current)
         {
             _seen.Add(toast.Id);
 
-            if (MissedMessages.IsMissedOutlook(toast.CreationTime, missedSince) &&
-                TryReadOutlook(toast) is { } text)
+            if (!MissedMessages.IsMissedOutlook(toast.CreationTime, missedSince))
+                continue;
+
+            try
             {
-                missed.Add(new MissedOutlookToast(text, toast.CreationTime, detectedAtUtc, QueueId(toast)));
+                if (ReadOutlook(toast) is { } text)
+                    missed.Add(new MissedOutlookToast(text, toast.CreationTime, detectedAtUtc, QueueId(toast)));
+            }
+            catch (Exception ex)
+            {
+                _log("A notification from before could not be read: " + ex.Message, ex);
             }
         }
 
@@ -123,11 +135,23 @@ internal sealed class OutlookToastWatcher
                     if (_seen.Contains(toast.Id))
                         continue;
 
-                    if (TryReadOutlook(toast) is { } text)
+                    string? text;
+                    try
+                    {
+                        text = ReadOutlook(toast);
+                    }
+                    catch (Exception ex)
+                    {
+                        GiveUpAfterSeveralReads(toast, ex);
+                        continue;
+                    }
+
+                    if (text is not null)
                         await ForwardAsync(toast, text, detectedAtUtc);
 
                     // Only now: a failed save is tried again on the next read.
                     _seen.Add(toast.Id);
+                    _failedReads.Remove(toast.Id);
                 }
 
                 _lastError = null;
@@ -145,6 +169,22 @@ internal sealed class OutlookToastWatcher
                 _lastError = ex.Message;
             }
         }
+    }
+
+    // Windows sometimes cannot hand over a notification it has only just shown. Tried again with
+    // the next reads; one that never works is said in the log, as it may have been a mail.
+    private void GiveUpAfterSeveralReads(UserNotification toast, Exception ex)
+    {
+        int attempts = _failedReads.GetValueOrDefault(toast.Id) + 1;
+        _failedReads[toast.Id] = attempts;
+        DebugTrace.Detail($"A Windows notification could not be read (attempt {attempts})", ex);
+
+        if (attempts < MaxReadAttempts)
+            return;
+
+        _failedReads.Remove(toast.Id);
+        _seen.Add(toast.Id);
+        _log("A Windows notification could not be read and was skipped: " + ex.Message, ex);
     }
 
     private async Task ForwardAsync(UserNotification toast, string text, DateTimeOffset detectedAtUtc)
@@ -167,36 +207,30 @@ internal sealed class OutlookToastWatcher
     private static string QueueId(UserNotification toast) =>
         $"{toast.Id}:{toast.CreationTime.UtcDateTime.Ticks}";
 
-    // Null for other apps and for notifications without readable text. Teams messages come from
-    // the OneDrive inbox, not from here.
-    private static string? TryReadOutlook(UserNotification toast)
+    // Null for other apps and for notifications without text. Teams messages come from the
+    // OneDrive inbox, not from here. Throws when Windows cannot hand over the notification.
+    private static string? ReadOutlook(UserNotification toast)
     {
-        try
-        {
-            string app = toast.AppInfo?.DisplayInfo?.DisplayName ?? string.Empty;
+        string app = toast.AppInfo?.DisplayInfo?.DisplayName ?? string.Empty;
 
-            if (!app.Contains("Outlook", StringComparison.OrdinalIgnoreCase))
-                return null;
+        if (!app.Contains("Outlook", StringComparison.OrdinalIgnoreCase))
+            return null;
 
-            NotificationBinding? binding = toast.Notification?.Visual?
-                .GetBinding(KnownNotificationBindings.ToastGeneric);
+        NotificationBinding? binding = toast.Notification?.Visual?
+            .GetBinding(KnownNotificationBindings.ToastGeneric);
 
-            if (binding is null)
-                return null;
-
-            string text = string.Join('\n', binding.GetTextElements()
+        string text = binding is null
+            ? string.Empty
+            : string.Join('\n', binding.GetTextElements()
                 .Select(element => element.Text?.Trim())
                 .Where(line => !string.IsNullOrWhiteSpace(line)));
 
-            if (text.Length == 0)
-                return null;
-
-            return text.Length > MaxTextLength ? text[..MaxTextLength] + "… [truncated]" : text;
-        }
-        catch (Exception ex)
+        if (text.Length == 0)
         {
-            DebugTrace.Detail("A Windows notification could not be read", ex);
+            DebugTrace.Line("An Outlook notification had no text and was skipped.");
             return null;
         }
+
+        return text.Length > MaxTextLength ? text[..MaxTextLength] + "… [truncated]" : text;
     }
 }

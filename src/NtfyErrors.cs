@@ -44,6 +44,11 @@ public static class NtfyErrors
         _ => false
     };
 
+    /// <summary>There was no connection to ntfy.sh, so it never saw the message.</summary>
+    public static bool IsUnreachable(Exception ex) => ex is
+        HttpRequestException { StatusCode: null } or
+        HttpRequestException { HttpRequestError: HttpRequestError.ProxyTunnelError };
+
     // The response can depend on the message or its topic. Other topics may still work.
     private static bool IsRequestSpecific(HttpStatusCode status) =>
         status is HttpStatusCode.BadRequest

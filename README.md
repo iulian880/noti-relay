@@ -69,7 +69,7 @@ The [delivery queue](src/DeliveryQueue.cs) holds up to 500 pending items. The [w
 
 - **No connection:** it tries again after 2 seconds, then at most every 30 seconds, and right away when Windows reports a network change or wakes from sleep.
 - **Many waiting:** when 10 or more are due, notifications for the same topic are [joined](src/DeliveryBatch.cs) into one message with the time and sender of each.
-- **ntfy.sh limit (HTTP 429):** it waits as long as the server asks. The free service accepts 250 messages a day from one IP address.
+- **ntfy.sh limit (HTTP 429):** it waits as long as the server asks, or until the PC is on another network. The free service accepts 250 messages a day from one IP address.
 - **After sleep:** Teams messages from the last 30 minutes are sent; the app asks about older ones.
 
 If notifications still arrive late, **Delivery** › **Sent** shows how long each one spent before reaching the PC, on the PC and on the way to ntfy.sh. On Android, turn on **Instant delivery** for the topic in the ntfy app; without it, Android may hold notifications back.

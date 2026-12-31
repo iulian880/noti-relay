@@ -40,14 +40,21 @@ public sealed class ProcessedMessagesTests : IDisposable
     }
 
     [Fact]
-    public void FailedSave_RecordsNothing()
+    public void FailedSave_IsRemembered_AndSavedLater()
     {
         ProcessedMessages processed = Open();
         _protection.FailWrites = true;
 
         Assert.Throws<IOException>(() => processed.Add(["a"], T0));
 
-        Assert.False(processed.Contains("a"));
+        Assert.True(processed.Contains("a"));
+        Assert.False(processed.TrySave());
+        Assert.False(Open().Contains("a"));
+
+        _protection.FailWrites = false;
+
+        Assert.True(processed.TrySave());
+        Assert.True(Open().Contains("a"));
     }
 
     [Fact]

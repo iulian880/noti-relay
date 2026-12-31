@@ -310,9 +310,7 @@ public sealed class AppSettings
         await _saveGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            // Only the "last active" time changes here, so a power loss costs nothing: do not
-            // force the disk to flush every time.
-            await Task.Run(() => WriteSettingsFile(json, flushToDisk: false)).ConfigureAwait(false);
+            await Task.Run(() => WriteSettingsFile(json)).ConfigureAwait(false);
         }
         finally
         {
@@ -320,7 +318,7 @@ public sealed class AppSettings
         }
     }
 
-    private static void WriteSettingsFile(string json, bool flushToDisk = true)
+    private static void WriteSettingsFile(string json)
     {
         Directory.CreateDirectory(SettingsDirectory);
 
@@ -332,7 +330,10 @@ public sealed class AppSettings
         {
             writer.Write(json);
             writer.Flush();
-            stream.Flush(flushToDisk);
+
+            // On the disk before it replaces the good file: otherwise a power cut can leave an
+            // empty settings.json, with no topic and every source off.
+            stream.Flush(flushToDisk: true);
         }
 
         File.Move(tempPath, SettingsPath, overwrite: true);

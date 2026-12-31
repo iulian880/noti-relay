@@ -76,6 +76,10 @@ public partial class MainWindow
                     AddLog("Sending stays stopped so they are not sent. Press Resume sending to try again.");
                     return;
                 }
+
+                // Some may still be on hold from the question at launch: this answer covers them.
+                if (send)
+                    await _deliveryQueue.ReleaseHeldAsync();
             }
 
             _sendingGate.Open();

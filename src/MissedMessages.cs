@@ -161,6 +161,9 @@ public static class MissedMessages
     public static bool SleptBetween(DateTimeOffset beforeUtc, DateTimeOffset afterUtc) =>
         afterUtc - beforeUtc >= SleepGap;
 
+    /// <summary>Made by <see cref="Title"/>, so its text already says when it was written.</summary>
+    public static bool IsMissedTitle(string title) => title.StartsWith(TitlePrefix, StringComparison.Ordinal);
+
     public static string Title(string title)
     {
         string full = TitlePrefix + title;

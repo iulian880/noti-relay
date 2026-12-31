@@ -69,7 +69,7 @@ internal static class DeliveryBatch
     // already carry their time in the text.
     private static string Line(QueuedNotification item)
     {
-        if (item.Message.StartsWith('['))
+        if (MissedMessages.IsMissedTitle(item.Title))
             return $"{item.Title}: {item.Message}";
 
         DateTime written = item.Origin?.OriginalAtUtc?.LocalDateTime

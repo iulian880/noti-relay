@@ -296,6 +296,7 @@ public sealed class TeamsInboxWatcher
         {
             try
             {
+                _processed.TrySave();
                 await ApplyHeldDecisionAsync(cancellationToken);
 
                 var (paths, rescan) = TakeChanges();

@@ -123,8 +123,9 @@ public sealed class DeliveryWorker
 
         lock (_activityLock)
         {
+            DateTime nowUtc = DateTime.UtcNow;
             DateTime readyUtc = TransportReadyUtc;
-            DateTimeOffset? readyAt = readyUtc > DateTime.UtcNow ? DeliveryActivity.AsUtc(readyUtc) : null;
+            DateTimeOffset? readyAt = readyUtc > nowUtc ? DeliveryActivity.AsUtc(readyUtc) : null;
             // Also set while an attempt is under way in an outage: it is not over until one succeeds.
             string? reason = readyAt.HasValue && _throttle.NextSendUtc > _outage.PausedUntilUtc
                 ? "ntfy.sh rate limit reached (429)"
@@ -133,7 +134,9 @@ public sealed class DeliveryWorker
             return new DeliveryActivitySnapshot(
                 pending, _recent.Reverse().ToArray(), _activeId, _savingConfirmation,
                 !_gate.IsOpen, readyAt, reason,
-                CanRetryTransport: _outage.IsActive && _throttle.NextSendUtc <= DateTime.UtcNow);
+                CanRetryTransport: _throttle.NextSendUtc > nowUtc
+                    ? _throttle.CanRetryEarlier(nowUtc)
+                    : _outage.IsActive);
         }
     }
 
@@ -149,20 +152,23 @@ public sealed class DeliveryWorker
         }
 
         bool scheduled = await _queue.ScheduleRetryEarlierAsync(id, cancellationToken);
-        return TryEndOutagePause() || scheduled;
+        return TryEndPause() || scheduled;
     }
 
     /// <summary>
-    /// The network changed or the PC woke up: if ntfy.sh was unreachable, try again now instead
-    /// of at the end of the pause.
+    /// The network changed or the PC woke up: if ntfy.sh was unreachable or refused more messages,
+    /// try again now instead of at the end of the pause.
     /// </summary>
-    public void ConnectionMayBeBack() => TryEndOutagePause();
+    public void ConnectionMayBeBack() => TryEndPause();
 
-    private bool TryEndOutagePause()
+    private bool TryEndPause()
     {
         lock (_activityLock)
         {
-            if (!_outage.TryRetryEarlier(DateTime.UtcNow))
+            DateTime nowUtc = DateTime.UtcNow;
+            bool outageEnded = _outage.TryRetryEarlier(nowUtc);
+            bool limitEnded = _throttle.TryRetryEarlier(nowUtc);
+            if (!outageEnded && !limitEnded)
                 return false;
         }
 
@@ -383,8 +389,10 @@ public sealed class DeliveryWorker
             return;
         }
 
-        // Failing again right after another item went through means it is this item, not the network.
-        bool onlyThisItem = !_outage.IsActive && batch.Count == 1 && _failedInOutage.Contains(first.Id);
+        // Failing again right after another item went through means it is this item, unless there
+        // was no connection at all: then the network was lost again.
+        bool onlyThisItem = !_outage.IsActive && batch.Count == 1 && _failedInOutage.Contains(first.Id) &&
+                            !NtfyErrors.IsUnreachable(ex);
 
         if (outage && !onlyThisItem)
         {

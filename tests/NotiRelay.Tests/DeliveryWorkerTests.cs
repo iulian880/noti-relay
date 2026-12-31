@@ -104,6 +104,52 @@ public sealed class DeliveryWorkerTests : IAsyncLifetime
         Assert.True(await Eventually.True(() => ntfy.Accepted.Length == 1, 1));
     }
 
+    // ntfy counts the daily limit per internet connection, so another network may have some left.
+    [Fact]
+    public async Task NetworkChange_EndsTheWaitForTheDailyLimit()
+    {
+        int refusals = 1;
+        var ntfy = new FakeNtfy(_ =>
+        {
+            if (Interlocked.Decrement(ref refusals) < 0)
+                return null;
+            var limited = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            limited.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromHours(6));
+            return limited;
+        });
+        DeliveryQueue queue = OpenQueue();
+        DeliveryWorker worker = Start(queue, ntfy);
+        await Add(queue, "a");
+        Assert.True(await Eventually.True(() => ntfy.Requests == 1));
+        Assert.True(await Eventually.True(
+            () => worker.GetActivityAsync(CancellationToken.None).Result is { CanRetryTransport: true }, 1));
+
+        worker.ConnectionMayBeBack();
+
+        Assert.True(await Eventually.True(() => ntfy.Accepted.Length == 1, 1));
+    }
+
+    // Lost, back for a moment, lost again: still the network, not the notification.
+    [Fact]
+    public async Task UnstableConnection_DoesNotGiveANotificationAPauseOfItsOwn()
+    {
+        bool stable = false;
+        var ntfy = new FakeNtfy(body => body == "text a" && !Volatile.Read(ref stable)
+            ? throw new HttpRequestException("no network")
+            : null);
+        DeliveryQueue queue = OpenQueue();
+        await Add(queue, "a");
+        await Add(queue, "b");
+        await queue.ReleaseHeldAsync();
+        DeliveryWorker worker = Start(queue, ntfy);
+
+        Assert.True(await Eventually.True(() => ntfy.Accepted.Length == 1 && ntfy.Requests >= 4));
+        Volatile.Write(ref stable, true);
+        worker.ConnectionMayBeBack();
+
+        Assert.True(await Eventually.True(() => ntfy.Accepted.Length == 2, 1));
+    }
+
     [Fact]
     public async Task ANotificationThatAlwaysFails_DoesNotBlockTheOthers()
     {

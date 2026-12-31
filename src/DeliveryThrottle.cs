@@ -65,6 +65,22 @@ public sealed class DeliveryThrottle
             : null;
     }
 
+    /// <summary>True during a wait longer than the usual pace, such as the daily limit.</summary>
+    internal bool CanRetryEarlier(DateTime nowUtc) => NextSendUtc - nowUtc > Interval;
+
+    /// <summary>
+    /// Allows one attempt now: the user asked, the network changed or the PC woke up. ntfy counts
+    /// per internet connection, so another one may have messages left.
+    /// </summary>
+    internal bool TryRetryEarlier(DateTime nowUtc)
+    {
+        if (!CanRetryEarlier(nowUtc))
+            return false;
+
+        NextSendUtc = nowUtc;
+        return true;
+    }
+
     /// <summary>Records a delivery: while slow, the next one waits its turn.</summary>
     public void RecordSent(DateTime nowUtc)
     {

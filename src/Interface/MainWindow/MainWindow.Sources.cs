@@ -364,10 +364,36 @@ public partial class MainWindow
     private async Task BeginTeamsAsync(
         IReadOnlyList<MissedTeamsMessage>? held = null, DateTimeOffset? launchTime = null)
     {
+        // At launch this is done already. Turned on later, so weeks of old messages are not offered.
+        if (held is null)
+            await RemoveOldTeamsFilesAsync();
+
         await _teamsInboxWatcher.StartAsync(_settings.TeamsInboxPath, held, launchTime, _startupCancellation.Token);
 
         if (!string.IsNullOrWhiteSpace(_teamsInboxWatcher.RecoveryWarning))
             AddLog("Teams inbox: " + _teamsInboxWatcher.RecoveryWarning);
+    }
+
+    private async Task RemoveOldTeamsFilesAsync()
+    {
+        string inboxPath = _settings.TeamsInboxPath;
+        CancellationToken cancellationToken = _startupCancellation.Token;
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (Directory.Exists(inboxPath))
+                {
+                    _teamsInboxWatcher.PrepareAtStartup(
+                        inboxPath, DateTimeOffset.UtcNow, collectMissed: false, cancellationToken);
+                }
+            }, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            AddLog("Could not remove old files from the Teams inbox: " + ex.Message, ex);
+        }
     }
 
     private async void ChooseFolder_Click(object sender, System.Windows.RoutedEventArgs e)
